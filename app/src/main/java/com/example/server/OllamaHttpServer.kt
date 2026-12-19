@@ -1,0 +1,736 @@
+package com.example.server
+
+import android.util.Log
+import com.example.data.OllaNodeRepository
+import com.example.data.local.LocalModelEntity
+import com.example.data.local.RequestLogEntity
+import com.example.data.local.ServerSettingsStore
+import com.example.data.model.CURATED_MOBILE_MODELS
+import com.example.data.model.GenerationParams
+import com.example.data.model.ServerRuntimeState
+import com.example.engine.LocalInferenceEngine
+import com.example.engine.ModelDownloadManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class OllamaHttpServer(
+    private val repository: OllaNodeRepository,
+    private val settingsStore: ServerSettingsStore,
+    private val engine: LocalInferenceEngine,
+    private val downloadManager: ModelDownloadManager,
+    private val runtimeStateProvider: () -> ServerRuntimeState,
+    private val onStatsChanged: (activeRequests: Int, totalRequests: Long) -> Unit,
+    private val onModelStateChanged: suspend () -> Unit
+) {
+    private var serverScope: CoroutineScope? = null
+    private var acceptJob: Job? = null
+    private var serverSocket: ServerSocket? = null
+
+    val activeRequests = AtomicInteger(0)
+    val totalRequests = AtomicLong(0)
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    fun start(bindAddress: String, port: Int): Result<Unit> {
+        stop()
+        return runCatching {
+            val socket = ServerSocket()
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 50)
+            serverSocket = socket
+            isRunning = true
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            serverScope = scope
+            acceptJob = scope.launch {
+                while (isActive && !socket.isClosed) {
+                    try {
+                        val client = socket.accept()
+                        launch { handleClient(client) }
+                    } catch (e: Exception) {
+                        if (!socket.isClosed) {
+                            Log.w(TAG, "Accept error: ${e.message}")
+                        }
+                    }
+                }
+            }
+            Unit
+        }.onFailure {
+            stop()
+        }
+    }
+
+    fun stop() {
+        isRunning = false
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptJob?.cancel()
+        acceptJob = null
+        serverScope?.cancel()
+        serverScope = null
+        activeRequests.set(0)
+        onStatsChanged(0, totalRequests.get())
+    }
+
+    private suspend fun handleClient(socket: Socket) {
+        socket.use { client ->
+            client.soTimeout = 120_000
+            val clientIp = client.inetAddress?.hostAddress ?: "unknown"
+            val startMs = System.currentTimeMillis()
+            var method = "GET"
+            var rawPath = "/"
+            var statusCode = 500
+            var modelName = ""
+            var tokensOut = 0
+            var errorMsg = ""
+            var preview = ""
+
+            val activeNow = activeRequests.incrementAndGet()
+            val totalNow = totalRequests.incrementAndGet()
+            onStatsChanged(activeNow, totalNow)
+
+            try {
+                val input = BufferedInputStream(client.getInputStream())
+                val output = BufferedOutputStream(client.getOutputStream())
+                val req = readHttpRequest(input) ?: return
+                method = req.method
+                rawPath = req.path
+                val cleanPath = rawPath.substringBefore('?')
+                preview = req.body.take(180)
+                val cors = settingsStore.current.corsAllowed
+
+                if (method == "OPTIONS") {
+                    statusCode = 204
+                    writeResponse(output, 204, "No Content", "text/plain", ByteArray(0), cors)
+                    return
+                }
+
+                when {
+                    method == "GET" && (cleanPath == "/" || cleanPath == "/index.html") -> {
+                        statusCode = 200
+                        writeResponse(
+                            output,
+                            200,
+                            "OK",
+                            "text/html; charset=utf-8",
+                            WebDashboardHtml.HTML.toByteArray(Charsets.UTF_8),
+                            cors
+                        )
+                    }
+
+                    method == "GET" && cleanPath == "/api/version" -> {
+                        statusCode = 200
+                        val body = JSONObject().put("version", OLLAMA_COMPAT_VERSION).toString()
+                        writeJson(output, 200, "OK", body, cors)
+                    }
+
+                    method == "GET" && cleanPath == "/api/tags" -> {
+                        statusCode = 200
+                        val models = repository.getAllModels()
+                        writeJson(output, 200, "OK", buildTagsJson(models).toString(), cors)
+                    }
+
+                    method == "GET" && cleanPath == "/api/ps" -> {
+                        statusCode = 200
+                        val loaded = engine.loadedModel.value
+                        writeJson(output, 200, "OK", buildPsJson(loaded).toString(), cors)
+                    }
+
+                    method == "POST" && cleanPath == "/api/show" -> {
+                        val json = parseJsonObject(req.body)
+                        val name = json.optString("model").ifBlank { json.optString("name") }
+                        modelName = name
+                        val model = repository.getModelByName(name) ?: engine.loadedModel.value
+                        if (model == null) {
+                            statusCode = 404
+                            errorMsg = "model '$name' not found"
+                            writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                        } else {
+                            statusCode = 200
+                            writeJson(output, 200, "OK", buildShowJson(model).toString(), cors)
+                        }
+                    }
+
+                    method == "POST" && cleanPath == "/api/generate" -> {
+                        val json = parseJsonObject(req.body)
+                        val requestedModel = json.optString("model")
+                        val prompt = json.optString("prompt")
+                        val systemPrompt = json.optString("system")
+                        val stream = json.optBoolean("stream", true)
+                        modelName = requestedModel.ifBlank { engine.loadedModel.value?.name.orEmpty() }
+
+                        val ensureResult = ensureModelLoaded(requestedModel)
+                        if (ensureResult.isFailure) {
+                            statusCode = 404
+                            errorMsg = ensureResult.exceptionOrNull()?.message ?: "Kein Modell geladen"
+                            writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                        } else {
+                            val activeModelName = engine.loadedModel.value?.name ?: modelName
+                            val params = mergeOptions(json.optJSONObject("options"), systemPrompt)
+                            statusCode = 200
+                            tokensOut = handleGenerateStream(
+                                output = output,
+                                modelName = activeModelName,
+                                prompt = prompt,
+                                params = params,
+                                stream = stream,
+                                cors = cors
+                            )
+                        }
+                    }
+
+                    method == "POST" && cleanPath == "/api/chat" -> {
+                        val json = parseJsonObject(req.body)
+                        val requestedModel = json.optString("model")
+                        val messages = json.optJSONArray("messages") ?: JSONArray()
+                        val stream = json.optBoolean("stream", true)
+                        modelName = requestedModel.ifBlank { engine.loadedModel.value?.name.orEmpty() }
+
+                        val ensureResult = ensureModelLoaded(requestedModel)
+                        if (ensureResult.isFailure) {
+                            statusCode = 404
+                            errorMsg = ensureResult.exceptionOrNull()?.message ?: "Kein Modell geladen"
+                            writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                        } else {
+                            val activeModelName = engine.loadedModel.value?.name ?: modelName
+                            val (formattedPrompt, sysOverride) = formatChatMessages(messages)
+                            val params = mergeOptions(json.optJSONObject("options"), sysOverride)
+                            statusCode = 200
+                            tokensOut = handleChatStream(
+                                output = output,
+                                modelName = activeModelName,
+                                prompt = formattedPrompt,
+                                params = params,
+                                stream = stream,
+                                cors = cors
+                            )
+                        }
+                    }
+
+                    method == "POST" && cleanPath == "/api/pull" -> {
+                        val json = parseJsonObject(req.body)
+                        val tag = json.optString("model").ifBlank { json.optString("name") }.trim()
+                        val customUrl = json.optString("url").trim()
+                        modelName = tag
+                        val catalog = CURATED_MOBILE_MODELS.firstOrNull { it.tag.equals(tag, ignoreCase = true) }
+                        val downloadUrl = customUrl.ifBlank { catalog?.downloadUrl.orEmpty() }
+
+                        if (tag.isBlank() || downloadUrl.isBlank()) {
+                            statusCode = 400
+                            errorMsg = "Unbekanntes Tag. Gib eine direkte .gguf-URL im Feld 'url' an oder wähle ein Katalog-Tag (z. B. smollm2:135m)."
+                            writeJson(output, 400, "Bad Request", errorJson(errorMsg), cors)
+                        } else {
+                            statusCode = 200
+                            startChunkedJsonHeader(output, cors)
+                            writeChunk(output, JSONObject().put("status", "pulling $tag").toString() + "\n")
+                            val result = downloadManager.downloadGguf(
+                                tag = tag,
+                                url = downloadUrl,
+                                fileName = catalog?.fileName ?: "${tag.replace(':', '-')}.gguf",
+                                family = catalog?.family ?: ModelDownloadManager.inferFamily(downloadUrl),
+                                parameterSize = catalog?.parameterSize ?: ModelDownloadManager.inferParamSize(downloadUrl),
+                                quantization = catalog?.quantization ?: ModelDownloadManager.inferQuantization(downloadUrl)
+                            )
+                            result.onSuccess { entity ->
+                                repository.upsertModel(entity)
+                                writeChunk(output, JSONObject().put("status", "success").put("total", entity.sizeBytes).put("completed", entity.sizeBytes).toString() + "\n")
+                            }.onFailure { err ->
+                                errorMsg = err.message ?: "Download fehlgeschlagen"
+                                writeChunk(output, JSONObject().put("error", errorMsg).toString() + "\n")
+                            }
+                            endChunked(output)
+                        }
+                    }
+
+                    (method == "DELETE" || method == "POST") && cleanPath == "/api/delete" -> {
+                        val json = parseJsonObject(req.body)
+                        val name = json.optString("model").ifBlank { json.optString("name") }.trim()
+                        modelName = name
+                        val model = repository.getModelByName(name)
+                        if (model == null) {
+                            statusCode = 404
+                            errorMsg = "model '$name' not found"
+                            writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                        } else {
+                            if (engine.loadedModel.value?.id == model.id) {
+                                engine.unloadModel()
+                            }
+                            downloadManager.deleteModelFile(model)
+                            repository.deleteModel(model.id)
+                            onModelStateChanged()
+                            statusCode = 200
+                            writeJson(output, 200, "OK", JSONObject().put("status", "deleted").toString(), cors)
+                        }
+                    }
+
+                    method == "POST" && cleanPath == "/api/load" -> {
+                        val json = parseJsonObject(req.body)
+                        val name = json.optString("model").trim()
+                        modelName = name
+                        val res = ensureModelLoaded(name)
+                        if (res.isSuccess) {
+                            statusCode = 200
+                            writeJson(output, 200, "OK", JSONObject().put("status", "loaded").put("model", name).toString(), cors)
+                        } else {
+                            statusCode = 400
+                            errorMsg = res.exceptionOrNull()?.message ?: "Konnte Modell nicht laden"
+                            writeJson(output, 400, "Bad Request", errorJson(errorMsg), cors)
+                        }
+                    }
+
+                    method == "POST" && cleanPath == "/api/unload" -> {
+                        engine.unloadModel()
+                        repository.clearLoadedModelFlags()
+                        onModelStateChanged()
+                        statusCode = 200
+                        writeJson(output, 200, "OK", JSONObject().put("status", "unloaded").toString(), cors)
+                    }
+
+                    method == "GET" && cleanPath == "/api/status" -> {
+                        statusCode = 200
+                        val st = runtimeStateProvider()
+                        val body = JSONObject()
+                            .put("status", st.status.name)
+                            .put("local_ip", st.localIp)
+                            .put("port", st.port)
+                            .put("uptime_seconds", st.uptimeSeconds)
+                            .put("active_requests", activeRequests.get())
+                            .put("total_requests", totalRequests.get())
+                            .put("loaded_model", st.loadedModelName ?: JSONObject.NULL)
+                            .put("ram_used_mb", st.ramUsedMb)
+                            .put("ram_total_mb", st.ramTotalMb)
+                            .put("wake_lock", st.wakeLockActive)
+                            .put("wifi_lock", st.wifiLockActive)
+                            .put("battery_unrestricted", st.isBatteryOptimizationIgnored)
+                            .toString()
+                        writeJson(output, 200, "OK", body, cors)
+                    }
+
+                    method == "GET" && cleanPath == "/api/logs" -> {
+                        statusCode = 200
+                        val logs = repository.getRecentLogs(80)
+                        val arr = JSONArray()
+                        logs.forEach { l ->
+                            arr.put(
+                                JSONObject()
+                                    .put("id", l.id)
+                                    .put("timestamp", l.timestamp)
+                                    .put("method", l.method)
+                                    .put("path", l.path)
+                                    .put("client_ip", l.clientIp)
+                                    .put("status_code", l.statusCode)
+                                    .put("latency_ms", l.latencyMs)
+                                    .put("model_name", l.modelName)
+                                    .put("tokens_out", l.tokensOut)
+                                    .put("error", l.errorMessage)
+                            )
+                        }
+                        writeJson(output, 200, "OK", JSONObject().put("logs", arr).toString(), cors)
+                    }
+
+                    else -> {
+                        statusCode = 404
+                        errorMsg = "Endpoint not found: $cleanPath"
+                        writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                    }
+                }
+            } catch (e: Exception) {
+                errorMsg = e.message ?: "Internal server error"
+                Log.e(TAG, "HTTP handler error on $method $rawPath", e)
+            } finally {
+                val activeAfter = activeRequests.decrementAndGet().coerceAtLeast(0)
+                onStatsChanged(activeAfter, totalRequests.get())
+                if (rawPath != "/api/status" && rawPath != "/api/logs") {
+                    val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    runCatching {
+                        repository.recordLog(
+                            RequestLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                method = method,
+                                path = rawPath,
+                                clientIp = clientIp,
+                                statusCode = statusCode,
+                                latencyMs = latency,
+                                modelName = modelName,
+                                tokensOut = tokensOut,
+                                errorMessage = errorMsg,
+                                requestPreview = preview
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureModelLoaded(requestedName: String): Result<Unit> {
+        val current = engine.loadedModel.value
+        if (current != null && (requestedName.isBlank() || current.name.equals(requestedName, ignoreCase = true))) {
+            return Result.success(Unit)
+        }
+        val target = if (requestedName.isNotBlank()) {
+            repository.getModelByName(requestedName)
+                ?: repository.getAllModels().firstOrNull { it.name.contains(requestedName, ignoreCase = true) }
+        } else {
+            repository.getAllModels().firstOrNull()
+        }
+        if (target == null) {
+            return Result.failure(IllegalStateException("Modell '${requestedName.ifBlank { "(keines installiert)" }}' nicht gefunden"))
+        }
+        val loadRes = engine.loadModel(target, settingsStore.current.contextSize)
+        if (loadRes.isSuccess) {
+            repository.markLoadedModel(target.id)
+            onModelStateChanged()
+        }
+        return loadRes
+    }
+
+    private suspend fun handleGenerateStream(
+        output: OutputStream,
+        modelName: String,
+        prompt: String,
+        params: GenerationParams,
+        stream: Boolean,
+        cors: Boolean
+    ): Int {
+        var totalTokens = 0
+        val sb = StringBuilder()
+        var durationNs = 0L
+        var errText: String? = null
+
+        if (stream) startChunkedJsonHeader(output, cors)
+
+        engine.generate(prompt, params).collect { chunk ->
+            if (chunk.errorMessage != null) {
+                errText = chunk.errorMessage
+            }
+            if (chunk.text.isNotEmpty()) {
+                sb.append(chunk.text)
+                totalTokens = chunk.tokensGenerated
+                if (stream) {
+                    val item = JSONObject()
+                        .put("model", modelName)
+                        .put("created_at", isoNow())
+                        .put("response", chunk.text)
+                        .put("done", false)
+                    writeChunk(output, item.toString() + "\n")
+                }
+            }
+            if (chunk.isDone) {
+                durationNs = chunk.durationMs * 1_000_000L
+                totalTokens = chunk.tokensGenerated.coerceAtLeast(totalTokens)
+            }
+        }
+
+        val finalObj = JSONObject()
+            .put("model", modelName)
+            .put("created_at", isoNow())
+            .put("response", if (stream) "" else sb.toString())
+            .put("done", true)
+            .put("total_duration", durationNs)
+            .put("eval_count", totalTokens)
+        if (errText != null) finalObj.put("error", errText)
+
+        if (stream) {
+            writeChunk(output, finalObj.toString() + "\n")
+            endChunked(output)
+        } else {
+            val code = if (errText != null) 500 else 200
+            writeJson(output, code, if (code == 200) "OK" else "Error", finalObj.toString(), cors)
+        }
+        return totalTokens
+    }
+
+    private suspend fun handleChatStream(
+        output: OutputStream,
+        modelName: String,
+        prompt: String,
+        params: GenerationParams,
+        stream: Boolean,
+        cors: Boolean
+    ): Int {
+        var totalTokens = 0
+        val sb = StringBuilder()
+        var durationNs = 0L
+        var errText: String? = null
+
+        if (stream) startChunkedJsonHeader(output, cors)
+
+        engine.generate(prompt, params).collect { chunk ->
+            if (chunk.errorMessage != null) errText = chunk.errorMessage
+            if (chunk.text.isNotEmpty()) {
+                sb.append(chunk.text)
+                totalTokens = chunk.tokensGenerated
+                if (stream) {
+                    val msgObj = JSONObject().put("role", "assistant").put("content", chunk.text)
+                    val item = JSONObject()
+                        .put("model", modelName)
+                        .put("created_at", isoNow())
+                        .put("message", msgObj)
+                        .put("done", false)
+                    writeChunk(output, item.toString() + "\n")
+                }
+            }
+            if (chunk.isDone) {
+                durationNs = chunk.durationMs * 1_000_000L
+                totalTokens = chunk.tokensGenerated.coerceAtLeast(totalTokens)
+            }
+        }
+
+        val finalMsg = JSONObject().put("role", "assistant").put("content", if (stream) "" else sb.toString())
+        val finalObj = JSONObject()
+            .put("model", modelName)
+            .put("created_at", isoNow())
+            .put("message", finalMsg)
+            .put("done", true)
+            .put("total_duration", durationNs)
+            .put("eval_count", totalTokens)
+        if (errText != null) finalObj.put("error", errText)
+
+        if (stream) {
+            writeChunk(output, finalObj.toString() + "\n")
+            endChunked(output)
+        } else {
+            val code = if (errText != null) 500 else 200
+            writeJson(output, code, if (code == 200) "OK" else "Error", finalObj.toString(), cors)
+        }
+        return totalTokens
+    }
+
+    private fun mergeOptions(options: JSONObject?, systemOverride: String): GenerationParams {
+        val base = settingsStore.toGenerationParams(systemOverride)
+        if (options == null) return base
+        return base.copy(
+            temperature = if (options.has("temperature")) options.optDouble("temperature", base.temperature.toDouble()).toFloat() else base.temperature,
+            topP = if (options.has("top_p")) options.optDouble("top_p", base.topP.toDouble()).toFloat() else base.topP,
+            topK = if (options.has("top_k")) options.optInt("top_k", base.topK) else base.topK,
+            maxTokens = if (options.has("num_predict")) options.optInt("num_predict", base.maxTokens) else base.maxTokens
+        )
+    }
+
+    private fun readHttpRequest(input: BufferedInputStream): RawHttpRequest? {
+        val headerBytes = ByteArrayOutputStream()
+        var prev3 = -1; var prev2 = -1; var prev1 = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) return null
+            headerBytes.write(b)
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) break
+            if (headerBytes.size() > 64 * 1024) return null
+            prev3 = prev2; prev2 = prev1; prev1 = b
+        }
+
+        val headerStr = headerBytes.toString(Charsets.UTF_8.name())
+        val lines = headerStr.split("\r\n").filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return null
+        val reqLine = lines[0].split(" ")
+        if (reqLine.size < 2) return null
+
+        val method = reqLine[0].uppercase()
+        val path = reqLine[1]
+        val headers = mutableMapOf<String, String>()
+        for (i in 1 until lines.size) {
+            val idx = lines[i].indexOf(':')
+            if (idx > 0) {
+                headers[lines[i].substring(0, idx).trim().lowercase()] = lines[i].substring(idx + 1).trim()
+            }
+        }
+
+        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 8 * 1024 * 1024) ?: 0
+        val bodyBytes = if (contentLength > 0) {
+            val buf = ByteArray(contentLength)
+            var offset = 0
+            while (offset < contentLength) {
+                val read = input.read(buf, offset, contentLength - offset)
+                if (read == -1) break
+                offset += read
+            }
+            buf.copyOf(offset)
+        } else {
+            ByteArray(0)
+        }
+
+        return RawHttpRequest(method, path, headers, String(bodyBytes, Charsets.UTF_8))
+    }
+
+    private fun writeJson(output: OutputStream, code: Int, reason: String, json: String, cors: Boolean) {
+        writeResponse(output, code, reason, "application/json; charset=utf-8", json.toByteArray(Charsets.UTF_8), cors)
+    }
+
+    private fun writeResponse(
+        output: OutputStream,
+        code: Int,
+        reason: String,
+        contentType: String,
+        body: ByteArray,
+        cors: Boolean
+    ) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 $code $reason\r\n")
+        sb.append("Content-Type: $contentType\r\n")
+        sb.append("Content-Length: ${body.size}\r\n")
+        sb.append("Connection: close\r\n")
+        if (cors) {
+            sb.append("Access-Control-Allow-Origin: *\r\n")
+            sb.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+        }
+        sb.append("\r\n")
+        output.write(sb.toString().toByteArray(Charsets.UTF_8))
+        if (body.isNotEmpty()) output.write(body)
+        output.flush()
+    }
+
+    private fun startChunkedJsonHeader(output: OutputStream, cors: Boolean) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 200 OK\r\n")
+        sb.append("Content-Type: application/x-ndjson; charset=utf-8\r\n")
+        sb.append("Transfer-Encoding: chunked\r\n")
+        sb.append("Cache-Control: no-cache\r\n")
+        sb.append("Connection: close\r\n")
+        if (cors) {
+            sb.append("Access-Control-Allow-Origin: *\r\n")
+            sb.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+        }
+        sb.append("\r\n")
+        output.write(sb.toString().toByteArray(Charsets.UTF_8))
+        output.flush()
+    }
+
+    private fun writeChunk(output: OutputStream, text: String) {
+        val data = text.toByteArray(Charsets.UTF_8)
+        output.write("${data.size.toString(16)}\r\n".toByteArray(Charsets.US_ASCII))
+        output.write(data)
+        output.write("\r\n".toByteArray(Charsets.US_ASCII))
+        output.flush()
+    }
+
+    private fun endChunked(output: OutputStream) {
+        output.write("0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+        output.flush()
+    }
+
+    private data class RawHttpRequest(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val body: String
+    )
+
+    companion object {
+        private const val TAG = "OllamaHttpServer"
+        const val OLLAMA_COMPAT_VERSION = "0.6.0-ollanode"
+
+        fun errorJson(message: String): String =
+            JSONObject().put("error", message).toString()
+
+        fun parseJsonObject(raw: String): JSONObject =
+            if (raw.isBlank()) JSONObject() else runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+
+        fun isoNow(): String {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            return fmt.format(Date())
+        }
+
+        fun buildTagsJson(models: List<LocalModelEntity>): JSONObject {
+            val arr = JSONArray()
+            models.forEach { m ->
+                arr.put(
+                    JSONObject()
+                        .put("name", m.name)
+                        .put("model", m.name)
+                        .put("modified_at", isoNow())
+                        .put("size", m.sizeBytes)
+                        .put("digest", m.digest.ifBlank { "ollanode-local" })
+                        .put(
+                            "details",
+                            JSONObject()
+                                .put("format", "gguf")
+                                .put("family", m.family)
+                                .put("parameter_size", m.parameterSize)
+                                .put("quantization_level", m.quantization)
+                        )
+                )
+            }
+            return JSONObject().put("models", arr)
+        }
+
+        fun buildPsJson(loaded: LocalModelEntity?): JSONObject {
+            val arr = JSONArray()
+            if (loaded != null) {
+                arr.put(
+                    JSONObject()
+                        .put("name", loaded.name)
+                        .put("model", loaded.name)
+                        .put("size", loaded.sizeBytes)
+                        .put("size_vram", loaded.sizeBytes)
+                        .put("digest", loaded.digest.ifBlank { "ollanode-local" })
+                        .put(
+                            "details",
+                            JSONObject()
+                                .put("format", "gguf")
+                                .put("family", loaded.family)
+                                .put("parameter_size", loaded.parameterSize)
+                                .put("quantization_level", loaded.quantization)
+                        )
+                )
+            }
+            return JSONObject().put("models", arr)
+        }
+
+        fun buildShowJson(model: LocalModelEntity): JSONObject {
+            return JSONObject()
+                .put("modelfile", "FROM ${model.fileName}")
+                .put("parameters", "format gguf\nquantization ${model.quantization}")
+                .put(
+                    "details",
+                    JSONObject()
+                        .put("format", "gguf")
+                        .put("family", model.family)
+                        .put("parameter_size", model.parameterSize)
+                        .put("quantization_level", model.quantization)
+                )
+        }
+
+        fun formatChatMessages(messages: JSONArray): Pair<String, String> {
+            val sysParts = mutableListOf<String>()
+            val transcript = StringBuilder()
+            for (i in 0 until messages.length()) {
+                val obj = messages.optJSONObject(i) ?: continue
+                val role = obj.optString("role").lowercase()
+                val content = obj.optString("content")
+                when (role) {
+                    "system" -> sysParts.add(content)
+                    "user" -> transcript.append("User: ").append(content).append('\n')
+                    "assistant" -> transcript.append("Assistant: ").append(content).append('\n')
+                }
+            }
+            return transcript.toString().trim() to sysParts.joinToString("\n")
+        }
+    }
+}

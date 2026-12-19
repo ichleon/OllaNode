@@ -1,0 +1,525 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.OllaNodeApp
+import com.example.data.local.LocalModelEntity
+import com.example.data.local.PromptSnippetEntity
+import com.example.data.local.RequestLogEntity
+import com.example.data.local.TerminalEntryEntity
+import com.example.data.model.CatalogModel
+import com.example.data.model.DownloadProgress
+import com.example.data.model.ServerRuntimeState
+import com.example.data.model.ServerSettings
+import com.example.data.model.ServerStatus
+import com.example.engine.ParsedSlashCommand
+import com.example.engine.SlashCommandParser
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class OllaNodeViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as OllaNodeApp
+    private val container = app.container
+    private val repository = container.repository
+    private val settingsStore = container.settingsStore
+    private val engine = container.inferenceEngine
+    private val downloader = container.downloadManager
+
+    val runtimeState: StateFlow<ServerRuntimeState> = container.runtimeState
+    val settings: StateFlow<ServerSettings> = settingsStore.settings
+    val isGenerating: StateFlow<Boolean> = engine.isGenerating
+    val loadedModel: StateFlow<LocalModelEntity?> = engine.loadedModel
+    val activeDownloads: StateFlow<Map<String, DownloadProgress>> = downloader.activeDownloads
+
+    val models: StateFlow<List<LocalModelEntity>> = repository.models
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val terminalEntries: StateFlow<List<TerminalEntryEntity>> = repository.observeTerminal()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val snippets: StateFlow<List<PromptSnippetEntity>> = repository.snippets
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val requestLogs: StateFlow<List<RequestLogEntity>> = repository.observeLogs(300)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _streamingText = MutableStateFlow("")
+    val streamingText: StateFlow<String> = _streamingText.asStateFlow()
+
+    private val _loadingModelId = MutableStateFlow<Long?>(null)
+    val loadingModelId: StateFlow<Long?> = _loadingModelId.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    private val _exportEvents = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 4)
+    val exportEvents: SharedFlow<Pair<String, String>> = _exportEvents.asSharedFlow()
+
+    private var activeGenJob: Job? = null
+
+    fun refreshSystemStatus() {
+        container.refreshRuntimeSnapshot()
+    }
+
+    fun startServer() {
+        container.requestStartServer(app)
+    }
+
+    fun stopServer() {
+        container.requestStopServer(app)
+    }
+
+    fun toggleServer() {
+        when (runtimeState.value.status) {
+            ServerStatus.RUNNING, ServerStatus.STARTING -> stopServer()
+            ServerStatus.STOPPED, ServerStatus.ERROR -> startServer()
+        }
+    }
+
+    fun applyServerConfig(port: Int, bindAll: Boolean, cors: Boolean) {
+        if (port !in 1024..65535) {
+            emitToast("Port muss zwischen 1024 und 65535 liegen")
+            return
+        }
+        val prev = settingsStore.current
+        val needsRestart = prev.port != port || prev.bindAllInterfaces != bindAll
+        settingsStore.update {
+            it.copy(port = port, bindAllInterfaces = bindAll, corsAllowed = cors)
+        }
+        if (needsRestart) {
+            container.requestRestartServer(app)
+            emitToast("Konfiguration gespeichert — Server neu gestartet")
+        } else {
+            emitToast("Konfiguration gespeichert")
+        }
+    }
+
+    fun setKeepAwake(enabled: Boolean) {
+        settingsStore.update { it.copy(keepAwake = enabled) }
+        container.requestSyncLocks(app)
+    }
+
+    fun setAutoStartOnBoot(enabled: Boolean) {
+        settingsStore.update { it.copy(autoStartOnBoot = enabled) }
+    }
+
+    fun updateInferenceParams(
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        maxTokens: Int,
+        contextSize: Int,
+        threads: Int,
+        systemPrompt: String
+    ) {
+        settingsStore.update {
+            it.copy(
+                temperature = temperature.coerceIn(0f, 2f),
+                topP = topP.coerceIn(0.05f, 1f),
+                topK = topK.coerceIn(1, 200),
+                maxTokens = maxTokens.coerceIn(32, 4096),
+                contextSize = contextSize.coerceIn(512, 8192),
+                threads = threads.coerceIn(1, 12),
+                systemPrompt = systemPrompt.trim()
+            )
+        }
+        emitToast("Parameter gespeichert")
+    }
+
+    // --- Terminal ---
+
+    fun sendTerminalInput(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
+
+        if (SlashCommandParser.isSlashCommand(trimmed)) {
+            handleSlashCommand(trimmed)
+            return
+        }
+
+        if (isGenerating.value) return
+
+        activeGenJob?.cancel()
+        activeGenJob = viewModelScope.launch {
+            val activeModel = loadedModel.value
+            repository.addTerminalEntry(
+                TerminalEntryEntity(role = "user", content = trimmed, modelName = activeModel?.name.orEmpty())
+            )
+            if (activeModel == null) {
+                repository.addTerminalEntry(
+                    TerminalEntryEntity(
+                        role = "system",
+                        content = "Kein GGUF-Modell im RAM geladen. Wechsle zu „Modelle“, lade ein Modell herunter/importiere es und tippe auf „Laden“ — oder nutze /use <name>.",
+                        isError = true
+                    )
+                )
+                return@launch
+            }
+
+            _streamingText.value = ""
+            val params = settingsStore.toGenerationParams()
+            val accumulated = StringBuilder()
+            var finalTokens = 0
+            var finalDuration = 0L
+            var finalTps = 0.0
+            var errMsg: String? = null
+
+            val started = System.currentTimeMillis()
+            engine.generate(trimmed, params).collect { chunk ->
+                if (chunk.errorMessage != null) {
+                    errMsg = chunk.errorMessage
+                }
+                if (chunk.text.isNotEmpty()) {
+                    accumulated.append(chunk.text)
+                    _streamingText.value = accumulated.toString()
+                }
+                if (chunk.isDone) {
+                    finalTokens = chunk.tokensGenerated
+                    finalDuration = chunk.durationMs
+                    finalTps = chunk.tokensPerSec
+                }
+            }
+
+            // Record local terminal call in request logs too
+            repository.recordLog(
+                RequestLogEntity(
+                    timestamp = System.currentTimeMillis(),
+                    method = "POST",
+                    path = "/terminal/local",
+                    clientIp = "127.0.0.1",
+                    statusCode = if (errMsg == null) 200 else 500,
+                    latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+                    modelName = activeModel.name,
+                    tokensOut = finalTokens,
+                    errorMessage = errMsg.orEmpty(),
+                    requestPreview = trimmed.take(120)
+                )
+            )
+
+            val output = accumulated.toString()
+            _streamingText.value = ""
+            repository.addTerminalEntry(
+                TerminalEntryEntity(
+                    role = "assistant",
+                    content = if (output.isNotBlank()) output else (errMsg ?: "(Keine Ausgabe)"),
+                    modelName = activeModel.name,
+                    tokensGenerated = finalTokens,
+                    durationMs = finalDuration,
+                    tokensPerSec = finalTps,
+                    isError = errMsg != null && output.isBlank()
+                )
+            )
+        }
+    }
+
+    fun stopGeneration() {
+        engine.stopGeneration()
+    }
+
+    private fun handleSlashCommand(raw: String) {
+        viewModelScope.launch {
+            repository.addTerminalEntry(TerminalEntryEntity(role = "command", content = raw))
+            when (val cmd = SlashCommandParser.parse(raw)) {
+                is ParsedSlashCommand.Help -> {
+                    val lines = buildString {
+                        appendLine("Verfügbare Slash-Befehle:")
+                        appendLine("  /models              Installierte GGUF-Modelle anzeigen")
+                        appendLine("  /use <name>          Modell in den RAM laden")
+                        appendLine("  /sys <text>          System-Prompt setzen")
+                        appendLine("  /temp <0.0-2.0>      Temperature anpassen")
+                        appendLine("  /params              Aktive Parameter anzeigen")
+                        appendLine("  /save Titel | Text   Snippet speichern")
+                        appendLine("  /status              Server-, RAM- & Lock-Status")
+                        appendLine("  /export              Verlauf als Markdown teilen")
+                        appendLine("  /clear               Terminal-Verlauf leeren")
+                    }.trimEnd()
+                    addSystemMsg(lines)
+                }
+
+                is ParsedSlashCommand.ListModels -> {
+                    val list = repository.getAllModels()
+                    if (list.isEmpty()) {
+                        addSystemMsg("Keine Modelle installiert. Öffne den Tab „Modelle“ zum Herunterladen oder Importieren.")
+                    } else {
+                        val activeId = loadedModel.value?.id
+                        val text = buildString {
+                            appendLine("Installierte Modelle (${list.size}):")
+                            list.forEach { m ->
+                                val mark = if (m.id == activeId) "● [IM RAM]" else "○"
+                                appendLine("  $mark ${m.name}  (${formatBytes(m.sizeBytes)}, ${m.quantization})")
+                            }
+                        }.trimEnd()
+                        addSystemMsg(text)
+                    }
+                }
+
+                is ParsedSlashCommand.UseModel -> {
+                    val target = repository.getAllModels().firstOrNull {
+                        it.name.equals(cmd.modelQuery, ignoreCase = true) ||
+                            it.name.contains(cmd.modelQuery, ignoreCase = true)
+                    }
+                    if (target == null) {
+                        addSystemMsg("Modell „${cmd.modelQuery}“ nicht gefunden. Nutze /models.", isError = true)
+                    } else {
+                        loadModel(target)
+                        addSystemMsg("Lade „${target.name}“ in den Arbeitsspeicher…")
+                    }
+                }
+
+                is ParsedSlashCommand.SetSystemPrompt -> {
+                    settingsStore.update { it.copy(systemPrompt = cmd.prompt) }
+                    addSystemMsg("System-Prompt aktualisiert:\n${cmd.prompt}")
+                }
+
+                is ParsedSlashCommand.SetTemperature -> {
+                    settingsStore.update { it.copy(temperature = cmd.value) }
+                    addSystemMsg("Temperature auf ${"%.2f".format(cmd.value)} gesetzt.")
+                }
+
+                is ParsedSlashCommand.ShowParams -> {
+                    val s = settingsStore.current
+                    addSystemMsg(
+                        """
+                        Aktive Parameter:
+                          temperature : ${"%.2f".format(s.temperature)}
+                          top_p       : ${"%.2f".format(s.topP)}
+                          top_k       : ${s.topK}
+                          max_tokens  : ${s.maxTokens}
+                          context     : ${s.contextSize}
+                          threads     : ${s.threads}
+                          system      : ${s.systemPrompt.take(120)}
+                        """.trimIndent()
+                    )
+                }
+
+                is ParsedSlashCommand.SaveSnippet -> {
+                    repository.addSnippet(PromptSnippetEntity(title = cmd.title, content = cmd.content))
+                    addSystemMsg("Snippet „${cmd.title}“ gespeichert.")
+                }
+
+                is ParsedSlashCommand.Status -> {
+                    container.refreshRuntimeSnapshot()
+                    val st = runtimeState.value
+                    addSystemMsg(
+                        """
+                        OllaNode Status:
+                          Server      : ${st.status.name} (${st.baseUrl})
+                          Uptime      : ${formatDuration(st.uptimeSeconds)}
+                          Requests    : ${st.totalRequests} (aktiv: ${st.activeRequests})
+                          Modell      : ${st.loadedModelName ?: "keines geladen"}
+                          RAM         : ${st.ramUsedMb} / ${st.ramTotalMb} MB
+                          WakeLock    : ${if (st.wakeLockActive) "AKTIV" else "AUS"}
+                          Akku-Opt.   : ${if (st.isBatteryOptimizationIgnored) "Ausgenommen (OK)" else "Aktiv (Warnung)"}
+                        """.trimIndent()
+                    )
+                }
+
+                is ParsedSlashCommand.Export -> exportTerminalMarkdown()
+                is ParsedSlashCommand.Clear -> {
+                    repository.clearTerminal()
+                    emitToast("Terminal geleert")
+                }
+                is ParsedSlashCommand.Unknown -> addSystemMsg(cmd.error, isError = true)
+            }
+        }
+    }
+
+    private suspend fun addSystemMsg(text: String, isError: Boolean = false) {
+        repository.addTerminalEntry(
+            TerminalEntryEntity(role = "system", content = text, isError = isError)
+        )
+    }
+
+    fun clearTerminal() {
+        viewModelScope.launch {
+            repository.clearTerminal()
+            emitToast("Terminal geleert")
+        }
+    }
+
+    fun exportTerminalMarkdown() {
+        viewModelScope.launch {
+            val entries = repository.getTerminalHistory()
+            if (entries.isEmpty()) {
+                emitToast("Keine Einträge zum Exportieren")
+                return@launch
+            }
+            val md = buildString {
+                appendLine("# OllaNode Terminal Export")
+                appendLine()
+                entries.forEach { e ->
+                    when (e.role) {
+                        "user" -> appendLine("**> User**\n\n${e.content}\n")
+                        "assistant" -> appendLine("**${e.modelName.ifBlank { "Assistant" }}** (${"%.1f".format(e.tokensPerSec)} tok/s)\n\n${e.content}\n")
+                        "command" -> appendLine("`${e.content}`\n")
+                        else -> appendLine("> ${e.content}\n")
+                    }
+                    appendLine("---")
+                    appendLine()
+                }
+            }
+            _exportEvents.tryEmit("OllaNode Terminal Export" to md)
+        }
+    }
+
+    // --- Snippets ---
+
+    fun addSnippet(title: String, alias: String, content: String) {
+        if (title.isBlank() || content.isBlank()) return
+        viewModelScope.launch {
+            repository.addSnippet(
+                PromptSnippetEntity(
+                    title = title.trim(),
+                    commandAlias = alias.trim(),
+                    content = content.trim()
+                )
+            )
+            emitToast("Snippet gespeichert")
+        }
+    }
+
+    fun deleteSnippet(id: Long) {
+        viewModelScope.launch {
+            repository.deleteSnippet(id)
+        }
+    }
+
+    // --- Models ---
+
+    fun availableStorageBytes(): Long = downloader.availableStorageBytes()
+    fun usedStorageBytes(): Long = downloader.usedStorageBytes()
+
+    fun downloadCatalogModel(model: CatalogModel) {
+        viewModelScope.launch {
+            val res = downloader.downloadGguf(
+                tag = model.tag,
+                url = model.downloadUrl,
+                fileName = model.fileName,
+                family = model.family,
+                parameterSize = model.parameterSize,
+                quantization = model.quantization
+            )
+            res.onSuccess { entity ->
+                repository.upsertModel(entity)
+                emitToast("${entity.name} erfolgreich heruntergeladen")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Download abgebrochen/fehlgeschlagen")
+            }
+        }
+    }
+
+    fun downloadCustomUrl(tag: String, url: String) {
+        if (tag.isBlank() || url.isBlank()) {
+            emitToast("Tag und .gguf-URL erforderlich")
+            return
+        }
+        val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "${tag.replace(':', '-')}.gguf" }
+        viewModelScope.launch {
+            val res = downloader.downloadGguf(tag = tag.trim(), url = url.trim(), fileName = fileName)
+            res.onSuccess { entity ->
+                repository.upsertModel(entity)
+                emitToast("${entity.name} installiert")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Download fehlgeschlagen")
+            }
+        }
+    }
+
+    fun cancelDownload(tag: String) {
+        downloader.cancelDownload(tag)
+        emitToast("Download abgebrochen")
+    }
+
+    fun importSafModel(uri: Uri) {
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        viewModelScope.launch {
+            val res = downloader.importFromSafUri(uri)
+            res.onSuccess { entity ->
+                repository.upsertModel(entity)
+                emitToast("${entity.name} importiert")
+            }.onFailure { err ->
+                emitToast("Import fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun loadModel(model: LocalModelEntity) {
+        if (_loadingModelId.value != null) return
+        viewModelScope.launch {
+            _loadingModelId.value = model.id
+            val res = engine.loadModel(model, settingsStore.current.contextSize)
+            _loadingModelId.value = null
+            res.onSuccess {
+                repository.markLoadedModel(model.id)
+                container.refreshRuntimeSnapshot()
+                emitToast("${model.name} im RAM geladen")
+            }.onFailure { err ->
+                emitToast("Fehler beim Laden: ${err.message}")
+            }
+        }
+    }
+
+    fun unloadModel() {
+        viewModelScope.launch {
+            engine.unloadModel()
+            repository.clearLoadedModelFlags()
+            container.refreshRuntimeSnapshot()
+            emitToast("Modell entladen")
+        }
+    }
+
+    fun deleteModel(model: LocalModelEntity) {
+        viewModelScope.launch {
+            if (loadedModel.value?.id == model.id) {
+                engine.unloadModel()
+            }
+            downloader.deleteModelFile(model)
+            repository.deleteModel(model.id)
+            container.refreshRuntimeSnapshot()
+            emitToast("${model.name} gelöscht")
+        }
+    }
+
+    // --- Logs ---
+
+    fun clearLogs() {
+        viewModelScope.launch {
+            repository.clearLogs()
+            emitToast("Logs geleert")
+        }
+    }
+
+    fun exportLogsText() {
+        viewModelScope.launch {
+            val logs = repository.getRecentLogs(200)
+            if (logs.isEmpty()) {
+                emitToast("Keine Logs zum Teilen")
+                return@launch
+            }
+            val txt = logs.joinToString("\n") { l ->
+                "${formatClock(l.timestamp)} | ${l.method} ${l.path} | ${l.statusCode} | ${l.latencyMs}ms | ${l.clientIp} ${l.errorMessage}"
+            }
+            _exportEvents.tryEmit("OllaNode Server Logs" to txt)
+        }
+    }
+
+    fun emitToast(message: String) {
+        _snackbarEvents.tryEmit(message)
+    }
+}

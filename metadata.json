@@ -1,0 +1,6 @@
+{
+  "name": "OllaNode",
+  "description": "Lokaler On-Device LLM-Server, GGUF Modell-Manager und Terminal mit Ollama-kompatibler LAN-API und Browser-Web-UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,311 @@
+package com.example.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material.icons.outlined.Router
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.data.model.ServerStatus
+import com.example.ui.screens.LogsScreen
+import com.example.ui.screens.ModelsScreen
+import com.example.ui.screens.ServerScreen
+import com.example.ui.screens.TerminalScreen
+
+enum class OllaTab(
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val tag: String
+) {
+    SERVER(R.string.nav_server, Icons.Filled.Router, Icons.Outlined.Router, "nav_server"),
+    TERMINAL(R.string.nav_terminal, Icons.Filled.Terminal, Icons.Outlined.Terminal, "nav_terminal"),
+    MODELS(R.string.nav_models, Icons.Filled.Memory, Icons.Outlined.Memory, "nav_models"),
+    LOGS(R.string.nav_logs, Icons.Filled.ReceiptLong, Icons.Outlined.ReceiptLong, "nav_logs")
+}
+
+@Composable
+fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
+    val context = LocalContext.current
+    var currentTab by rememberSaveable { mutableStateOf(OllaTab.SERVER) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val runtime by viewModel.runtimeState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val models by viewModel.models.collectAsStateWithLifecycle()
+    val loadedModel by viewModel.loadedModel.collectAsStateWithLifecycle()
+    val loadingModelId by viewModel.loadingModelId.collectAsStateWithLifecycle()
+    val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
+    val entries by viewModel.terminalEntries.collectAsStateWithLifecycle()
+    val streamingText by viewModel.streamingText.collectAsStateWithLifecycle()
+    val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
+    val snippets by viewModel.snippets.collectAsStateWithLifecycle()
+    val logs by viewModel.requestLogs.collectAsStateWithLifecycle()
+
+    // Request POST_NOTIFICATIONS cleanly on Android 13+ only when starting the background server
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Foreground service works either way; permission only governs notification visibility on API 33+.
+        viewModel.startServer()
+    }
+
+    fun handleToggleServer() {
+        val starting = runtime.status == ServerStatus.STOPPED || runtime.status == ServerStatus.ERROR
+        if (starting && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        viewModel.toggleServer()
+    }
+
+    BackHandler(enabled = currentTab != OllaTab.SERVER) {
+        currentTab = OllaTab.SERVER
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.exportEvents.collect { (subject, text) ->
+            runCatching {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, subject)
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                context.startActivity(Intent.createChooser(sendIntent, subject))
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                if (!useRail) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp,
+                            modifier = Modifier.navigationBarsPadding()
+                        ) {
+                            OllaTab.entries.forEach { tab ->
+                                val selected = currentTab == tab
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { currentTab = tab },
+                                    icon = {
+                                        Box {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = stringResource(tab.labelRes)
+                                            )
+                                            if (tab == OllaTab.SERVER && runtime.status == ServerStatus.RUNNING) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.primary)
+                                                )
+                                            }
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = stringResource(tab.labelRes),
+                                            maxLines = 1
+                                        )
+                                    },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ),
+                                    modifier = Modifier.testTag(tab.tag)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .windowInsetsPadding(WindowInsets.safeDrawing)
+                    ) {
+                        OllaTab.entries.forEach { tab ->
+                            val selected = currentTab == tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { currentTab = tab },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = stringResource(tab.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(tab.labelRes), maxLines = 1) },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag(tab.tag)
+                            )
+                        }
+                    }
+                }
+
+                Crossfade(
+                    targetState = currentTab,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "tab_crossfade",
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                ) { tab ->
+                    when (tab) {
+                        OllaTab.SERVER -> ServerScreen(
+                            runtime = runtime,
+                            settings = settings,
+                            onToggleServer = ::handleToggleServer,
+                            onApplyConfig = viewModel::applyServerConfig,
+                            onKeepAwakeChanged = viewModel::setKeepAwake,
+                            onAutoStartChanged = viewModel::setAutoStartOnBoot,
+                            onCopied = viewModel::emitToast,
+                            onOpenModels = { currentTab = OllaTab.MODELS }
+                        )
+
+                        OllaTab.TERMINAL -> TerminalScreen(
+                            entries = entries,
+                            streamingText = streamingText,
+                            isGenerating = isGenerating,
+                            loadedModel = loadedModel,
+                            settings = settings,
+                            snippets = snippets,
+                            onSendInput = viewModel::sendTerminalInput,
+                            onStopGeneration = viewModel::stopGeneration,
+                            onSaveParams = viewModel::updateInferenceParams,
+                            onAddSnippet = viewModel::addSnippet,
+                            onDeleteSnippet = viewModel::deleteSnippet,
+                            onExportMarkdown = viewModel::exportTerminalMarkdown,
+                            onClearTerminal = viewModel::clearTerminal,
+                            onOpenModels = { currentTab = OllaTab.MODELS },
+                            onToast = viewModel::emitToast
+                        )
+
+                        OllaTab.MODELS -> ModelsScreen(
+                            models = models,
+                            loadedModel = loadedModel,
+                            loadingModelId = loadingModelId,
+                            activeDownloads = activeDownloads,
+                            availableStorageBytes = viewModel.availableStorageBytes(),
+                            usedStorageBytes = viewModel.usedStorageBytes(),
+                            onLoadModel = viewModel::loadModel,
+                            onUnloadModel = viewModel::unloadModel,
+                            onDeleteModel = viewModel::deleteModel,
+                            onDownloadCatalog = viewModel::downloadCatalogModel,
+                            onDownloadCustomUrl = viewModel::downloadCustomUrl,
+                            onCancelDownload = viewModel::cancelDownload,
+                            onImportSafUri = viewModel::importSafModel
+                        )
+
+                        OllaTab.LOGS -> LogsScreen(
+                            logs = logs,
+                            onClearLogs = viewModel::clearLogs,
+                            onExportLogs = viewModel::exportLogsText
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

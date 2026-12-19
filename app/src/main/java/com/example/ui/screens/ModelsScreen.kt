@@ -1,0 +1,505 @@
+package com.example.ui.screens
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.local.LocalModelEntity
+import com.example.data.model.CURATED_MOBILE_MODELS
+import com.example.data.model.CatalogModel
+import com.example.data.model.DownloadProgress
+import com.example.ui.components.EmptyTerminalState
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.TerminalCard
+import com.example.ui.formatBytes
+import com.example.ui.theme.MonoStyles
+
+@Composable
+fun ModelsScreen(
+    models: List<LocalModelEntity>,
+    loadedModel: LocalModelEntity?,
+    loadingModelId: Long?,
+    activeDownloads: Map<String, DownloadProgress>,
+    availableStorageBytes: Long,
+    usedStorageBytes: Long,
+    onLoadModel: (LocalModelEntity) -> Unit,
+    onUnloadModel: () -> Unit,
+    onDeleteModel: (LocalModelEntity) -> Unit,
+    onDownloadCatalog: (CatalogModel) -> Unit,
+    onDownloadCustomUrl: (tag: String, url: String) -> Unit,
+    onCancelDownload: (tag: String) -> Unit,
+    onImportSafUri: (Uri) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var showCustomUrlDialog by remember { mutableStateOf(false) }
+    var deleteCandidate by remember { mutableStateOf<LocalModelEntity?>(null) }
+
+    val safLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportSafUri(uri)
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Storage & Action Bar
+        item {
+            TerminalCard {
+                SectionHeader(
+                    title = "Lokaler GGUF-Speicher",
+                    icon = Icons.Default.Storage
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Belegt: ${formatBytes(usedStorageBytes)}",
+                        style = MonoStyles.LogLine.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = "Frei: ${formatBytes(availableStorageBytes)}",
+                        style = MonoStyles.LogLine,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = { safLauncher.launch(arrayOf("*/*")) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("import_gguf_button")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.models_import_gguf), maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { showCustomUrlDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("custom_url_download_button")
+                    ) {
+                        Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.models_custom_url), maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        // Active Downloads
+        if (activeDownloads.isNotEmpty()) {
+            items(activeDownloads.values.toList(), key = { "dl_${it.tag}" }) { dl ->
+                ActiveDownloadCard(
+                    progress = dl,
+                    onCancel = { onCancelDownload(dl.tag) }
+                )
+            }
+        }
+
+        // Installed Models
+        item {
+            SectionHeader(
+                title = "${stringResource(R.string.models_installed_title)} (${models.size})",
+                icon = Icons.Default.Memory,
+                accent = MaterialTheme.colorScheme.primary
+            )
+        }
+
+        if (models.isEmpty()) {
+            item {
+                TerminalCard {
+                    EmptyTerminalState(
+                        icon = Icons.Default.Memory,
+                        title = stringResource(R.string.models_empty_title),
+                        subtitle = stringResource(R.string.models_empty_subtitle)
+                    )
+                }
+            }
+        } else {
+            items(models, key = { "inst_${it.id}" }) { model ->
+                InstalledModelCard(
+                    model = model,
+                    isLoaded = loadedModel?.id == model.id,
+                    isLoading = loadingModelId == model.id,
+                    onLoad = { onLoadModel(model) },
+                    onUnload = onUnloadModel,
+                    onDelete = { deleteCandidate = model }
+                )
+            }
+        }
+
+        // Curated Mobile GGUF Catalog
+        item {
+            Spacer(Modifier.height(4.dp))
+            SectionHeader(
+                title = stringResource(R.string.models_catalog_title),
+                icon = Icons.Default.CloudDownload
+            )
+        }
+
+        items(CURATED_MOBILE_MODELS, key = { "cat_${it.tag}" }) { cat ->
+            val alreadyInstalled = models.any { it.name.equals(cat.tag, ignoreCase = true) }
+            val downloading = activeDownloads.containsKey(cat.tag)
+            CatalogModelCard(
+                model = cat,
+                alreadyInstalled = alreadyInstalled,
+                isDownloading = downloading,
+                onDownload = { onDownloadCatalog(cat) }
+            )
+        }
+
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+
+    if (showCustomUrlDialog) {
+        CustomUrlDialog(
+            onDismiss = { showCustomUrlDialog = false },
+            onConfirm = { tag, url ->
+                showCustomUrlDialog = false
+                onDownloadCustomUrl(tag, url)
+            }
+        )
+    }
+
+    deleteCandidate?.let { candidate ->
+        AlertDialog(
+            onDismissRequest = { deleteCandidate = null },
+            title = { Text("Modell löschen?") },
+            text = { Text("„${candidate.name}“ (${formatBytes(candidate.sizeBytes)}) wird aus OllaNode entfernt.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteModel(candidate)
+                        deleteCandidate = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text(stringResource(R.string.action_delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCandidate = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ActiveDownloadCard(
+    progress: DownloadProgress,
+    onCancel: () -> Unit
+) {
+    TerminalCard(borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Lade ${progress.tag}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                Text(
+                    text = "${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} · ${formatBytes(progress.bytesPerSecond)}/s",
+                    style = MonoStyles.LogLine,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onCancel) {
+                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.models_cancel))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (progress.totalBytes > 0L) {
+            LinearProgressIndicator(
+                progress = { progress.fraction },
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.primary
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+    }
+}
+
+@Composable
+private fun InstalledModelCard(
+    model: LocalModelEntity,
+    isLoaded: Boolean,
+    isLoading: Boolean,
+    onLoad: () -> Unit,
+    onUnload: () -> Unit,
+    onDelete: () -> Unit
+) {
+    TerminalCard(
+        borderColor = if (isLoaded) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+        else MaterialTheme.colorScheme.outlineVariant
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = model.name,
+                        style = MonoStyles.Endpoint.copy(fontWeight = FontWeight.Bold),
+                        color = if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (isLoaded) {
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = stringResource(R.string.models_loaded_badge),
+                                style = MonoStyles.CodeBadge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "${formatBytes(model.sizeBytes)} · ${model.parameterSize} · ${model.quantization}" +
+                        if (model.isSafUri) " · SAF" else "",
+                    style = MonoStyles.LogLine,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = stringResource(R.string.models_delete),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        if (isLoading) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text("Lade GGUF in den Arbeitsspeicher…", style = MaterialTheme.typography.bodySmall)
+            }
+        } else if (isLoaded) {
+            OutlinedButton(
+                onClick = onUnload,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(stringResource(R.string.models_unload))
+            }
+        } else {
+            Button(
+                onClick = onLoad,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(stringResource(R.string.models_load))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CatalogModelCard(
+    model: CatalogModel,
+    alreadyInstalled: Boolean,
+    isDownloading: Boolean,
+    onDownload: () -> Unit
+) {
+    TerminalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = model.tag,
+                    style = MonoStyles.Endpoint.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                Text(
+                    text = model.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Text(
+                    text = "~${formatBytes(model.approxSizeBytes)}",
+                    style = MonoStyles.CodeBadge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = model.description,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${model.parameterSize} · ${model.quantization} · ab ${model.recommendedRamGb} GB RAM",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = onDownload,
+                enabled = !alreadyInstalled && !isDownloading,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.testTag("download_${model.tag.replace(':', '_')}")
+            ) {
+                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    when {
+                        alreadyInstalled -> "Installiert"
+                        isDownloading -> "Lädt…"
+                        else -> "Pull"
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomUrlDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (tag: String, url: String) -> Unit
+) {
+    var tag by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("GGUF via URL herunterladen") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Gib einen Ollama-Tag und den direkten Link zu einer quantisierten .gguf-Datei ein (z. B. von Hugging Face).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = tag,
+                    onValueChange = { tag = it },
+                    label = { Text("Modell-Tag (z. B. mein-llm:q4)") },
+                    singleLine = true,
+                    textStyle = MonoStyles.LogLine,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("https://…/model.gguf") },
+                    singleLine = true,
+                    textStyle = MonoStyles.LogLine,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(tag, url) },
+                enabled = tag.isNotBlank() && url.startsWith("http", ignoreCase = true)
+            ) {
+                Text("Download")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
+}

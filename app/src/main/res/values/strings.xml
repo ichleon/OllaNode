@@ -1,0 +1,87 @@
+<resources>
+    <string name="app_name">OllaNode</string>
+
+    <!-- Navigation -->
+    <string name="nav_server">Server</string>
+    <string name="nav_terminal">Terminal</string>
+    <string name="nav_models">Modelle</string>
+    <string name="nav_logs">Logs</string>
+
+    <!-- Notification -->
+    <string name="notif_channel_name">OllaNode Server</string>
+    <string name="notif_channel_desc">Dauerhafter Status des lokalen Ollama-kompatiblen HTTP-Servers im Hintergrund</string>
+    <string name="notif_title_running">OllaNode aktiv</string>
+    <string name="notif_title_starting">OllaNode startet…</string>
+    <string name="notif_title_error">OllaNode Fehler</string>
+    <string name="notif_action_stop">Stoppen</string>
+    <string name="notif_action_copy">URL kopieren</string>
+    <string name="notif_no_model">Kein Modell geladen</string>
+
+    <!-- Server Screen -->
+    <string name="server_status_online">ONLINE</string>
+    <string name="server_status_starting">STARTET</string>
+    <string name="server_status_stopped">GESTOPPT</string>
+    <string name="server_status_error">FEHLER</string>
+    <string name="server_start_button">Server starten</string>
+    <string name="server_stop_button">Server stoppen</string>
+    <string name="server_endpoint_title">Netzwerk-Endpunkte &amp; QR</string>
+    <string name="server_background_title">Hintergrund-Betrieb</string>
+    <string name="server_settings_title">Server-Konfiguration</string>
+    <string name="server_copy_url">Base-URL</string>
+    <string name="server_copy_webui">Web-UI</string>
+    <string name="server_copy_curl">curl-Test</string>
+    <string name="server_copied_toast">In Zwischenablage kopiert</string>
+    <string name="server_port_label">Port (1024–65535)</string>
+    <string name="server_port_error">Bitte Port zwischen 1024 und 65535 eingeben</string>
+    <string name="server_bind_lan">Im WLAN freigeben (0.0.0.0)</string>
+    <string name="server_bind_local">Nur lokal erreichbar (127.0.0.1)</string>
+    <string name="server_cors_label">CORS für Browser-Apps erlauben</string>
+    <string name="server_keep_awake_label">Wach halten (WakeLock &amp; WLAN-Lock)</string>
+    <string name="server_keep_awake_desc">Bleibt bei ausgeschaltetem Bildschirm im WLAN erreichbar</string>
+    <string name="server_autostart_label">Auto-Start nach Geräte-Neustart</string>
+    <string name="server_autostart_desc">Startet den HTTP-Server nach einem Reboot automatisch</string>
+    <string name="server_battery_ok">Akku-Optimierung deaktiviert</string>
+    <string name="server_battery_warn">Akku-Optimierung aktiv – System könnte stoppen</string>
+    <string name="server_battery_action">Einstellen</string>
+
+    <!-- Terminal Screen -->
+    <string name="terminal_placeholder">Prompt eingeben oder / für Befehle…</string>
+    <string name="terminal_empty_title">Lokales On-Device Terminal</string>
+    <string name="terminal_empty_subtitle">Starte mit einem Prompt oder tippe /help für Slash-Befehle. Alle Daten bleiben lokal.</string>
+    <string name="terminal_send">Senden</string>
+    <string name="terminal_stop">Stoppen</string>
+    <string name="terminal_params">Parameter</string>
+    <string name="terminal_snippets">Snippets</string>
+    <string name="terminal_export">Export</string>
+    <string name="terminal_clear">Leeren</string>
+
+    <!-- Models Screen -->
+    <string name="models_import_gguf">.gguf importieren</string>
+    <string name="models_custom_url">URL-Download</string>
+    <string name="models_installed_title">Installierte Modelle</string>
+    <string name="models_catalog_title">Empfohlene Mobil-Modelle (GGUF)</string>
+    <string name="models_empty_title">Keine Modelle installiert</string>
+    <string name="models_empty_subtitle">Lade ein kompaktes GGUF-Modell herunter oder importiere eine lokale .gguf-Datei vom Gerät.</string>
+    <string name="models_load">Laden</string>
+    <string name="models_unload">Entladen</string>
+    <string name="models_loaded_badge">IM RAM</string>
+    <string name="models_delete">Löschen</string>
+    <string name="models_cancel">Abbrechen</string>
+
+    <!-- Logs Screen -->
+    <string name="logs_search_hint">Pfad, IP oder Status filtern…</string>
+    <string name="logs_empty_title">Keine API-Anfragen protokolliert</string>
+    <string name="logs_empty_subtitle">Sobald das Terminal oder LAN-Clients auf /api/* zugreifen, erscheinen Anfragen live hier.</string>
+    <string name="logs_clear">Logs leeren</string>
+    <string name="logs_export">Logs teilen</string>
+
+    <!-- General -->
+    <string name="action_save">Speichern</string>
+    <string name="action_cancel">Abbrechen</string>
+    <string name="action_close">Schließen</string>
+    <string name="action_delete">Löschen</string>
+    <string name="action_open_browser">Im Browser öffnen</string>
+    <string name="cd_qr_code">QR-Code für die OllaNode Browser-Web-UI</string>
+    <string name="cd_server_hero">Abstraktes Terminal-Netzwerkmuster</string>
+    <string name="cd_copy">Kopieren</string>
+</resources>
