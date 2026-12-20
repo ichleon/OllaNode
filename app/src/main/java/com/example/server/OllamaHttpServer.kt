@@ -54,14 +54,29 @@ class OllamaHttpServer(
     var isRunning: Boolean = false
         private set
 
-    fun start(bindAddress: String, port: Int): Result<Unit> {
+    @Volatile
+    var boundEndpoint: String? = null
+        private set
+
+    fun start(bindAllInterfaces: Boolean, port: Int): Result<String> {
         stop()
         return runCatching {
             val socket = ServerSocket()
             socket.reuseAddress = true
-            socket.bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 50)
+            val bindTarget = if (bindAllInterfaces) {
+                // Wildcard address binds dual-stack IPv4 (0.0.0.0) + IPv6 (::) on Android Linux kernels
+                InetSocketAddress(port)
+            } else {
+                InetSocketAddress(InetAddress.getLoopbackAddress(), port)
+            }
+            socket.bind(bindTarget, 128)
             serverSocket = socket
             isRunning = true
+
+            val resolvedHost = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
+            val endpoint = "$resolvedHost:${socket.localPort}"
+            boundEndpoint = endpoint
+            Log.i(TAG, "Listening on $endpoint (actual=${socket.localSocketAddress})")
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             serverScope = scope
@@ -69,6 +84,7 @@ class OllamaHttpServer(
                 while (isActive && !socket.isClosed) {
                     try {
                         val client = socket.accept()
+                        client.tcpNoDelay = true
                         launch { handleClient(client) }
                     } catch (e: Exception) {
                         if (!socket.isClosed) {
@@ -77,14 +93,29 @@ class OllamaHttpServer(
                     }
                 }
             }
-            Unit
+            endpoint
         }.onFailure {
             stop()
         }
     }
 
+    fun selfCheckLocal(port: Int): Boolean {
+        return runCatching {
+            Socket().use { test ->
+                test.connect(InetSocketAddress("127.0.0.1", port), 1500)
+                test.soTimeout = 1500
+                val out = test.getOutputStream()
+                out.write("GET /api/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                val firstLine = test.getInputStream().bufferedReader(Charsets.UTF_8).readLine().orEmpty()
+                firstLine.contains("200")
+            }
+        }.getOrDefault(false)
+    }
+
     fun stop() {
         isRunning = false
+        boundEndpoint = null
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptJob?.cancel()
@@ -97,7 +128,8 @@ class OllamaHttpServer(
 
     private suspend fun handleClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 120_000
+            // Short timeout while waiting for HTTP headers so speculative browser sockets release quickly.
+            client.soTimeout = 15_000
             val clientIp = client.inetAddress?.hostAddress ?: "unknown"
             val startMs = System.currentTimeMillis()
             var method = "GET"
@@ -116,6 +148,7 @@ class OllamaHttpServer(
                 val input = BufferedInputStream(client.getInputStream())
                 val output = BufferedOutputStream(client.getOutputStream())
                 val req = readHttpRequest(input) ?: return
+                client.soTimeout = 120_000
                 method = req.method
                 rawPath = req.path
                 val cleanPath = rawPath.substringBefore('?')
@@ -125,6 +158,18 @@ class OllamaHttpServer(
                 if (method == "OPTIONS") {
                     statusCode = 204
                     writeResponse(output, 204, "No Content", "text/plain", ByteArray(0), cors)
+                    return
+                }
+
+                if (method == "HEAD") {
+                    statusCode = 200
+                    writeResponse(output, 200, "OK", "text/html; charset=utf-8", ByteArray(0), cors)
+                    return
+                }
+
+                if (method == "GET" && cleanPath == "/favicon.ico") {
+                    statusCode = 204
+                    writeResponse(output, 204, "No Content", "image/x-icon", ByteArray(0), cors)
                     return
                 }
 

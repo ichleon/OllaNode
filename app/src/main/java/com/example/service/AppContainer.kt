@@ -63,7 +63,8 @@ class AppContainer(context: Context) {
                 _runtimeState.update {
                     it.copy(
                         localIp = snap.localIp,
-                        isWifiConnected = snap.isWifiConnected
+                        isWifiConnected = snap.isWifiConnected,
+                        isVpnActive = snap.isVpnActive
                     )
                 }
             }

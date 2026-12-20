@@ -123,47 +123,59 @@ class OllamaForegroundService : Service() {
                 status = ServerStatus.STARTING,
                 port = settings.port,
                 bindAllInterfaces = settings.bindAllInterfaces,
+                boundEndpoint = null,
+                localSelfCheckOk = null,
                 errorMessage = null
             )
         }
 
-        val startResult = container.httpServer.start(settings.bindAddress, settings.port)
-        if (startResult.isSuccess) {
-            startedAtMs = System.currentTimeMillis()
-            syncPowerLocks()
-            container.refreshRuntimeSnapshot()
-            container.updateRuntimeState {
-                it.copy(
-                    status = ServerStatus.RUNNING,
-                    uptimeSeconds = 0L,
-                    errorMessage = null
-                )
+        serviceScope.launch(Dispatchers.IO) {
+            val startResult = container.httpServer.start(settings.bindAllInterfaces, settings.port)
+            if (startResult.isSuccess) {
+                val endpoint = startResult.getOrNull()
+                val selfOk = container.httpServer.selfCheckLocal(settings.port)
+                startedAtMs = System.currentTimeMillis()
+                syncPowerLocks()
+                container.refreshRuntimeSnapshot()
+                container.updateRuntimeState {
+                    it.copy(
+                        status = ServerStatus.RUNNING,
+                        boundEndpoint = endpoint,
+                        localSelfCheckOk = selfOk,
+                        uptimeSeconds = 0L,
+                        errorMessage = if (selfOk) null else "Lokaler Selbsttest fehlgeschlagen"
+                    )
+                }
+                startMonitorLoop()
+                updateNotification()
+            } else {
+                val errMsg = startResult.exceptionOrNull()?.message
+                    ?: "Port ${settings.port} konnte nicht geöffnet werden"
+                Log.e(TAG, "Failed to start HTTP server: $errMsg")
+                releasePowerLocks()
+                container.settingsStore.setServerShouldRun(false)
+                container.updateRuntimeState {
+                    it.copy(
+                        status = ServerStatus.ERROR,
+                        boundEndpoint = null,
+                        localSelfCheckOk = false,
+                        errorMessage = errMsg,
+                        wakeLockActive = false,
+                        wifiLockActive = false
+                    )
+                }
+                updateNotification()
+                monitorJob?.cancel()
             }
-            startMonitorLoop()
-            updateNotification()
-        } else {
-            val errMsg = startResult.exceptionOrNull()?.message
-                ?: "Port ${settings.port} konnte nicht geöffnet werden"
-            Log.e(TAG, "Failed to start HTTP server: $errMsg")
-            releasePowerLocks()
-            container.settingsStore.setServerShouldRun(false)
-            container.updateRuntimeState {
-                it.copy(
-                    status = ServerStatus.ERROR,
-                    errorMessage = errMsg,
-                    wakeLockActive = false,
-                    wifiLockActive = false
-                )
-            }
-            updateNotification()
-            monitorJob?.cancel()
         }
     }
 
     private fun restartServerInternal() {
-        container.httpServer.stop()
-        releasePowerLocks()
-        startServerInternal()
+        serviceScope.launch(Dispatchers.IO) {
+            container.httpServer.stop()
+            releasePowerLocks()
+            startServerInternal()
+        }
     }
 
     private fun stopServerInternal() {
@@ -175,6 +187,8 @@ class OllamaForegroundService : Service() {
         container.updateRuntimeState {
             it.copy(
                 status = ServerStatus.STOPPED,
+                boundEndpoint = null,
+                localSelfCheckOk = null,
                 uptimeSeconds = 0L,
                 activeRequests = 0,
                 wakeLockActive = false,

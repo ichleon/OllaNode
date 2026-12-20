@@ -330,6 +330,33 @@ private fun ServerHeroCard(
                     }
                 }
 
+                if (isRunning && !runtime.boundEndpoint.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    val ok = runtime.localSelfCheckOk == true
+                    Text(
+                        text = "Socket aktiv: ${runtime.boundEndpoint}" +
+                            if (ok) " · Loopback OK" else " · Prüfe Selbsttest…",
+                        style = MonoStyles.LogLine,
+                        color = if (ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
+                    )
+                }
+
+                if (isRunning && runtime.isVpnActive) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Hinweis: Aktives VPN erkannt — schalte das VPN testweise aus oder prüfe AP-/Gäste-WLAN-Isolation im Router.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                } else if (isRunning && !runtime.isWifiConnected) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Hinweis: Keine aktive WLAN-Verbindung erkannt — im Mobilfunknetz ist das Handy nicht per LAN-IP erreichbar.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+
                 if (isError && !runtime.errorMessage.isNullOrBlank()) {
                     Spacer(Modifier.height(10.dp))
                     Text(
@@ -722,6 +749,17 @@ private fun ServerConfigCard(
         )
         Spacer(Modifier.height(14.dp))
 
+        val hasUnsavedChanges = (portInt != settings.port) ||
+            (bindAll != settings.bindAllInterfaces) ||
+            (cors != settings.corsAllowed)
+        if (hasUnsavedChanges) {
+            Text(
+                text = "Änderungen noch nicht aktiv — tippe auf Speichern, um den Server neu zu binden.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         Button(
             onClick = { if (portInt != null) onApplyConfig(portInt, bindAll, cors) },
             enabled = portValid,
