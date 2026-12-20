@@ -2,11 +2,14 @@ package com.example.engine
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,6 +18,7 @@ import java.net.NetworkInterface
 
 data class NetworkSnapshot(
     val localIp: String = "127.0.0.1",
+    val allLocalIpv4s: List<String> = emptyList(),
     val isWifiConnected: Boolean = false,
     val isVpnActive: Boolean = false
 )
@@ -69,6 +73,17 @@ class NetworkInfoProvider(context: Context) {
         return powerManager?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false
     }
 
+    fun isLocalNetworkPermissionGranted(): Boolean {
+        return if (Build.VERSION.SDK_INT >= ANDROID_17_API_LEVEL) {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                PERMISSION_ACCESS_LOCAL_NETWORK
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
     fun readMemoryMb(): Pair<Long, Long> {
         val info = ActivityManager.MemoryInfo()
         activityManager?.getMemoryInfo(info)
@@ -83,6 +98,7 @@ class NetworkInfoProvider(context: Context) {
         var isWifi = false
         var isVpn = false
         var lanIp: String? = null
+        val foundInterfaces = linkedMapOf<String, String>()
 
         if (cm != null) {
             runCatching {
@@ -99,29 +115,47 @@ class NetworkInfoProvider(context: Context) {
                     if (isLanTransport) {
                         isWifi = true
                         val linkProps = cm.getLinkProperties(net)
+                        val ifaceName = linkProps?.interfaceName ?: "lan"
                         val ipv4 = linkProps?.linkAddresses
                             ?.mapNotNull { it.address as? Inet4Address }
                             ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
                             ?.hostAddress
-                        if (!ipv4.isNullOrBlank() && lanIp == null) {
-                            lanIp = ipv4
+                        if (!ipv4.isNullOrBlank()) {
+                            foundInterfaces[ifaceName] = ipv4
+                            if (lanIp == null) {
+                                lanIp = ipv4
+                            }
                         }
                     }
                 }
             }
         }
 
-        val resolvedIp = lanIp ?: findLocalIpv4Fallback()
+        val fallbackList = findAllLocalIpv4Fallback()
+        for ((name, ip) in fallbackList) {
+            if (!foundInterfaces.containsKey(name)) {
+                foundInterfaces[name] = ip
+            }
+        }
+
+        val resolvedIp = lanIp
+            ?: fallbackList.firstOrNull { it.first.startsWith("wlan") || it.first.startsWith("eth") }?.second
+            ?: fallbackList.firstOrNull { it.first.startsWith("ap") || it.first.startsWith("swlan") }?.second
+            ?: fallbackList.firstOrNull()?.second
+
+        val formattedList = foundInterfaces.entries.map { "${it.key}: ${it.value}" }
+
         return NetworkSnapshot(
             localIp = resolvedIp ?: "127.0.0.1",
+            allLocalIpv4s = formattedList,
             isWifiConnected = isWifi || (resolvedIp != null && resolvedIp != "127.0.0.1"),
             isVpnActive = isVpn
         )
     }
 
-    private fun findLocalIpv4Fallback(): String? {
+    private fun findAllLocalIpv4Fallback(): List<Pair<String, String>> {
         return runCatching {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             val candidates = mutableListOf<Pair<String, String>>()
             val blockedPrefixes = listOf("tun", "tap", "ppp", "rmnet", "ccmni", "p2p", "dummy", "v4-", "lo")
             for (nif in interfaces) {
@@ -137,9 +171,12 @@ class NetworkInfoProvider(context: Context) {
                     }
                 }
             }
-            candidates.firstOrNull { it.first.startsWith("wlan") || it.first.startsWith("eth") }?.second
-                ?: candidates.firstOrNull { it.first.startsWith("ap") || it.first.startsWith("swlan") }?.second
-                ?: candidates.firstOrNull()?.second
-        }.getOrNull()
+            candidates
+        }.getOrDefault(emptyList())
+    }
+
+    companion object {
+        const val ANDROID_17_API_LEVEL = 37
+        const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 }

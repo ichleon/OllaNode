@@ -125,6 +125,7 @@ class OllamaForegroundService : Service() {
                 bindAllInterfaces = settings.bindAllInterfaces,
                 boundEndpoint = null,
                 localSelfCheckOk = null,
+                lanSelfCheckResult = null,
                 errorMessage = null
             )
         }
@@ -133,15 +134,30 @@ class OllamaForegroundService : Service() {
             val startResult = container.httpServer.start(settings.bindAllInterfaces, settings.port)
             if (startResult.isSuccess) {
                 val endpoint = startResult.getOrNull()
-                val selfOk = container.httpServer.selfCheckLocal(settings.port)
+                container.refreshRuntimeSnapshot()
+                val localIp = container.networkInfo.snapshot.value.localIp
+                val loopRes = container.httpServer.selfCheckHost("127.0.0.1", settings.port)
+                val lanRes = if (settings.bindAllInterfaces && localIp != "127.0.0.1") {
+                    container.httpServer.selfCheckHost(localIp, settings.port)
+                } else {
+                    null
+                }
+                val selfOk = loopRes.isSuccess
+                val lanText = when {
+                    !settings.bindAllInterfaces -> "Deaktiviert (nur 127.0.0.1)"
+                    localIp == "127.0.0.1" -> "Keine WLAN-IP gefunden"
+                    lanRes == null -> "Übersprungen"
+                    lanRes.isSuccess -> "OK (${lanRes.getOrNull()} ms)"
+                    else -> "Blockiert: ${lanRes.exceptionOrNull()?.message ?: "Timeout"}"
+                }
                 startedAtMs = System.currentTimeMillis()
                 syncPowerLocks()
-                container.refreshRuntimeSnapshot()
                 container.updateRuntimeState {
                     it.copy(
                         status = ServerStatus.RUNNING,
                         boundEndpoint = endpoint,
                         localSelfCheckOk = selfOk,
+                        lanSelfCheckResult = lanText,
                         uptimeSeconds = 0L,
                         errorMessage = if (selfOk) null else "Lokaler Selbsttest fehlgeschlagen"
                     )
@@ -159,6 +175,7 @@ class OllamaForegroundService : Service() {
                         status = ServerStatus.ERROR,
                         boundEndpoint = null,
                         localSelfCheckOk = false,
+                        lanSelfCheckResult = null,
                         errorMessage = errMsg,
                         wakeLockActive = false,
                         wifiLockActive = false
@@ -189,6 +206,7 @@ class OllamaForegroundService : Service() {
                 status = ServerStatus.STOPPED,
                 boundEndpoint = null,
                 localSelfCheckOk = null,
+                lanSelfCheckResult = null,
                 uptimeSeconds = 0L,
                 activeRequests = 0,
                 wakeLockActive = false,

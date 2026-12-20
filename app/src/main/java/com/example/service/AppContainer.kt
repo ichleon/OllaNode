@@ -50,7 +50,10 @@ class AppContainer(context: Context) {
         onStatsChanged = { active, total ->
             _runtimeState.update { it.copy(activeRequests = active, totalRequests = total) }
         },
-        onModelStateChanged = { refreshRuntimeSnapshot() }
+        onModelStateChanged = { refreshRuntimeSnapshot() },
+        onClientAccepted = { info ->
+            _runtimeState.update { it.copy(lastClientInfo = info) }
+        }
     )
 
     init {
@@ -63,6 +66,7 @@ class AppContainer(context: Context) {
                 _runtimeState.update {
                     it.copy(
                         localIp = snap.localIp,
+                        allLocalIpv4s = snap.allLocalIpv4s,
                         isWifiConnected = snap.isWifiConnected,
                         isVpnActive = snap.isVpnActive
                     )
@@ -106,6 +110,7 @@ class AppContainer(context: Context) {
         val (usedMb, totalMb) = networkInfo.readMemoryMb()
         val model = inferenceEngine.loadedModel.value
         val s = settingsStore.current
+        val localNetGranted = networkInfo.isLocalNetworkPermissionGranted()
         _runtimeState.update {
             it.copy(
                 port = s.port,
@@ -114,8 +119,42 @@ class AppContainer(context: Context) {
                 loadedModelSizeBytes = model?.sizeBytes ?: 0L,
                 ramUsedMb = usedMb,
                 ramTotalMb = totalMb,
-                isBatteryOptimizationIgnored = networkInfo.isBatteryOptimizationIgnored()
+                isBatteryOptimizationIgnored = networkInfo.isBatteryOptimizationIgnored(),
+                isLocalNetworkPermissionGranted = localNetGranted
             )
+        }
+    }
+
+    fun runConnectivityDiagnostics(onDone: (String) -> Unit = {}) {
+        appScope.launch {
+            refreshRuntimeSnapshot()
+            val s = settingsStore.current
+            val snap = networkInfo.snapshot.value
+            val loopRes = httpServer.selfCheckHost("127.0.0.1", s.port)
+            val lanRes = if (s.bindAllInterfaces && snap.localIp != "127.0.0.1") {
+                httpServer.selfCheckHost(snap.localIp, s.port)
+            } else {
+                null
+            }
+            val lanText = when {
+                !s.bindAllInterfaces -> "Deaktiviert (nur 127.0.0.1)"
+                snap.localIp == "127.0.0.1" -> "Keine WLAN-IP gefunden"
+                lanRes == null -> "Übersprungen"
+                lanRes.isSuccess -> "OK (${lanRes.getOrNull()} ms)"
+                else -> "Blockiert: ${lanRes.exceptionOrNull()?.message ?: "Timeout"}"
+            }
+            _runtimeState.update {
+                it.copy(
+                    localSelfCheckOk = loopRes.isSuccess,
+                    lanSelfCheckResult = lanText
+                )
+            }
+            val summary = if (loopRes.isSuccess && (lanRes == null || lanRes.isSuccess)) {
+                "Selbsttest OK: ${snap.localIp}:${s.port} antwortet"
+            } else {
+                "Selbsttest: Loopback=${if (loopRes.isSuccess) "OK" else "FEHLER"}, LAN=$lanText"
+            }
+            onDone(summary)
         }
     }
 

@@ -43,6 +43,11 @@
     <string name="server_battery_ok">Akku-Optimierung deaktiviert</string>
     <string name="server_battery_warn">Akku-Optimierung aktiv – System könnte stoppen</string>
     <string name="server_battery_action">Einstellen</string>
+    <string name="server_local_net_perm_title">Lokales Netzwerk erforderlich (Android 17)</string>
+    <string name="server_local_net_perm_desc">Ohne diese Freigabe blockiert Android eingehende LAN-Verbindungen lautlos (ERR_CONNECTION_TIMED_OUT).</string>
+    <string name="server_local_net_perm_allow">Erlauben</string>
+    <string name="server_local_net_perm_settings">App-Info</string>
+    <string name="server_run_diagnostics">Verbindung testen</string>
 
     <!-- Terminal Screen -->
     <string name="terminal_placeholder">Prompt eingeben oder / für Befehle…</string>

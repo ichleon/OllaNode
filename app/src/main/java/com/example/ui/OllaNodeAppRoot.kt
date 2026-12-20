@@ -46,6 +46,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,9 +61,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.ServerStatus
+import com.example.engine.NetworkInfoProvider
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.screens.ServerScreen
@@ -98,23 +103,70 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
     val snippets by viewModel.snippets.collectAsStateWithLifecycle()
     val logs by viewModel.requestLogs.collectAsStateWithLifecycle()
 
-    // Request POST_NOTIFICATIONS cleanly on Android 13+ only when starting the background server
-    val notifPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        // Foreground service works either way; permission only governs notification visibility on API 33+.
-        viewModel.startServer()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshSystemStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    var pendingStartAfterPermission by remember { mutableStateOf(false) }
+
+    // Request POST_NOTIFICATIONS (Android 13+) and ACCESS_LOCAL_NETWORK (Android 17+ / targetSdk 37)
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        viewModel.refreshSystemStatus()
+        val localNetDenied = results[NetworkInfoProvider.PERMISSION_ACCESS_LOCAL_NETWORK] == false
+        if (localNetDenied) {
+            viewModel.emitToast("Hinweis: Ohne „Lokales Netzwerk“-Freigabe blockiert Android 17 LAN-Zugriffe.")
+        }
+        if (pendingStartAfterPermission) {
+            pendingStartAfterPermission = false
+            viewModel.startServer()
+        }
+    }
+
+    fun missingPermissionsForServer(includeNotifications: Boolean): Array<String> {
+        val missing = mutableListOf<String>()
+        if (includeNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notifGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!notifGranted) missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= NetworkInfoProvider.ANDROID_17_API_LEVEL) {
+            val lanGranted = ContextCompat.checkSelfPermission(
+                context,
+                NetworkInfoProvider.PERMISSION_ACCESS_LOCAL_NETWORK
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!lanGranted) missing.add(NetworkInfoProvider.PERMISSION_ACCESS_LOCAL_NETWORK)
+        }
+        return missing.toTypedArray()
+    }
+
+    fun handleRequestLocalNetworkPermission() {
+        val perms = missingPermissionsForServer(includeNotifications = false)
+        if (perms.isNotEmpty()) {
+            pendingStartAfterPermission = false
+            permissionLauncher.launch(perms)
+        } else {
+            viewModel.refreshSystemStatus()
+        }
     }
 
     fun handleToggleServer() {
         val starting = runtime.status == ServerStatus.STOPPED || runtime.status == ServerStatus.ERROR
-        if (starting && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (starting) {
+            val missing = missingPermissionsForServer(includeNotifications = true)
+            if (missing.isNotEmpty()) {
+                pendingStartAfterPermission = true
+                permissionLauncher.launch(missing)
                 return
             }
         }
@@ -257,9 +309,16 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                             runtime = runtime,
                             settings = settings,
                             onToggleServer = ::handleToggleServer,
-                            onApplyConfig = viewModel::applyServerConfig,
+                            onApplyConfig = { port, bindAll, cors ->
+                                viewModel.applyServerConfig(port, bindAll, cors)
+                                if (bindAll && Build.VERSION.SDK_INT >= NetworkInfoProvider.ANDROID_17_API_LEVEL) {
+                                    handleRequestLocalNetworkPermission()
+                                }
+                            },
                             onKeepAwakeChanged = viewModel::setKeepAwake,
                             onAutoStartChanged = viewModel::setAutoStartOnBoot,
+                            onRequestLocalNetworkPermission = ::handleRequestLocalNetworkPermission,
+                            onRunDiagnostics = viewModel::runDiagnostics,
                             onCopied = viewModel::emitToast,
                             onOpenModels = { currentTab = OllaTab.MODELS }
                         )

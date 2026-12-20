@@ -86,6 +86,8 @@ fun ServerScreen(
     onApplyConfig: (port: Int, bindAll: Boolean, cors: Boolean) -> Unit,
     onKeepAwakeChanged: (Boolean) -> Unit,
     onAutoStartChanged: (Boolean) -> Unit,
+    onRequestLocalNetworkPermission: () -> Unit,
+    onRunDiagnostics: () -> Unit,
     onCopied: (String) -> Unit,
     onOpenModels: () -> Unit,
     modifier: Modifier = Modifier
@@ -116,7 +118,10 @@ fun ServerScreen(
                         ServerHeroCard(
                             runtime = runtime,
                             onToggleServer = onToggleServer,
-                            onOpenModels = onOpenModels
+                            onOpenModels = onOpenModels,
+                            onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                            onOpenAppSettings = { openAppDetailsSettings(context) },
+                            onRunDiagnostics = onRunDiagnostics
                         )
                     }
                     item {
@@ -159,7 +164,10 @@ fun ServerScreen(
                     ServerHeroCard(
                         runtime = runtime,
                         onToggleServer = onToggleServer,
-                        onOpenModels = onOpenModels
+                        onOpenModels = onOpenModels,
+                        onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                        onOpenAppSettings = { openAppDetailsSettings(context) },
+                        onRunDiagnostics = onRunDiagnostics
                     )
                 }
                 item {
@@ -194,7 +202,10 @@ fun ServerScreen(
 private fun ServerHeroCard(
     runtime: ServerRuntimeState,
     onToggleServer: () -> Unit,
-    onOpenModels: () -> Unit
+    onOpenModels: () -> Unit,
+    onRequestLocalNetworkPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onRunDiagnostics: () -> Unit
 ) {
     val isRunning = runtime.status == ServerStatus.RUNNING
     val isStarting = runtime.status == ServerStatus.STARTING
@@ -330,15 +341,112 @@ private fun ServerHeroCard(
                     }
                 }
 
+                if (!runtime.isLocalNetworkPermissionGranted && runtime.bindAllInterfaces) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = stringResource(R.string.server_local_net_perm_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(R.string.server_local_net_perm_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onRequestLocalNetworkPermission,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    ),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("request_local_net_button")
+                                ) {
+                                    Text(stringResource(R.string.server_local_net_perm_allow), maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenAppSettings,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("open_app_settings_button")
+                                ) {
+                                    Text(stringResource(R.string.server_local_net_perm_settings), maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (isRunning && !runtime.boundEndpoint.isNullOrBlank()) {
                     Spacer(Modifier.height(10.dp))
-                    val ok = runtime.localSelfCheckOk == true
-                    Text(
-                        text = "Socket aktiv: ${runtime.boundEndpoint}" +
-                            if (ok) " · Loopback OK" else " · Prüfe Selbsttest…",
-                        style = MonoStyles.LogLine,
-                        color = if (ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
-                    )
+                    val loopOk = runtime.localSelfCheckOk == true
+                    val lanText = runtime.lanSelfCheckResult ?: "Prüfe…"
+                    val lanOk = lanText.startsWith("OK")
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Socket: ${runtime.boundEndpoint} · Loopback: ${if (loopOk) "OK" else "FEHLER"}",
+                                style = MonoStyles.LogLine,
+                                color = if (loopOk) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                text = "LAN-Test (${runtime.localIp}): $lanText",
+                                style = MonoStyles.LogLine,
+                                color = if (lanOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                            )
+                            Text(
+                                text = "Letzter Client: ${runtime.lastClientInfo ?: "Noch kein Zugriff von außen"}",
+                                style = MonoStyles.LogLine,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (runtime.allLocalIpv4s.isNotEmpty()) {
+                                Text(
+                                    text = "IPv4s: ${runtime.allLocalIpv4s.joinToString(" · ")}",
+                                    style = MonoStyles.LogLine,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            OutlinedButton(
+                                onClick = onRunDiagnostics,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("run_diagnostics_button")
+                            ) {
+                                Text(stringResource(R.string.server_run_diagnostics), maxLines = 1)
+                            }
+                            Text(
+                                text = "Im Browser unbedingt http:// (nicht https://) öffnen. Bei Timeout trotz OK: AP-/Client-Isolation im Router prüfen.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
 
                 if (isRunning && runtime.isVpnActive) {
@@ -810,6 +918,16 @@ private fun SwitchSettingRow(
 private fun openBatterySettings(context: Context) {
     runCatching {
         val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        context.startActivity(intent)
+    }
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
         context.startActivity(intent)

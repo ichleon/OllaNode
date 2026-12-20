@@ -72,6 +72,12 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
         container.refreshRuntimeSnapshot()
     }
 
+    fun runDiagnostics() {
+        container.runConnectivityDiagnostics { summary ->
+            emitToast(summary)
+        }
+    }
+
     fun startServer() {
         container.requestStartServer(app)
     }

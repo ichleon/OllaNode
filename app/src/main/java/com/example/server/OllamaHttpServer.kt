@@ -41,7 +41,8 @@ class OllamaHttpServer(
     private val downloadManager: ModelDownloadManager,
     private val runtimeStateProvider: () -> ServerRuntimeState,
     private val onStatsChanged: (activeRequests: Int, totalRequests: Long) -> Unit,
-    private val onModelStateChanged: suspend () -> Unit
+    private val onModelStateChanged: suspend () -> Unit,
+    private val onClientAccepted: (String) -> Unit = {}
 ) {
     private var serverScope: CoroutineScope? = null
     private var acceptJob: Job? = null
@@ -58,23 +59,33 @@ class OllamaHttpServer(
     var boundEndpoint: String? = null
         private set
 
+    @Volatile
+    var boundPort: Int = -1
+        private set
+
+    @Volatile
+    var lastClientInfo: String? = null
+        private set
+
     fun start(bindAllInterfaces: Boolean, port: Int): Result<String> {
         stop()
         return runCatching {
             val socket = ServerSocket()
             socket.reuseAddress = true
             val bindTarget = if (bindAllInterfaces) {
-                // Wildcard address binds dual-stack IPv4 (0.0.0.0) + IPv6 (::) on Android Linux kernels
-                InetSocketAddress(port)
+                // Explicit IPv4 wildcard (0.0.0.0) avoids bindv6only=1 edge cases and requires no DNS lookup
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), port)
             } else {
-                InetSocketAddress(InetAddress.getLoopbackAddress(), port)
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port)
             }
             socket.bind(bindTarget, 128)
             serverSocket = socket
             isRunning = true
 
             val resolvedHost = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
-            val endpoint = "$resolvedHost:${socket.localPort}"
+            val actualPort = socket.localPort
+            boundPort = actualPort
+            val endpoint = "$resolvedHost:$actualPort"
             boundEndpoint = endpoint
             Log.i(TAG, "Listening on $endpoint (actual=${socket.localSocketAddress})")
 
@@ -85,6 +96,13 @@ class OllamaHttpServer(
                     try {
                         val client = socket.accept()
                         client.tcpNoDelay = true
+                        val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
+                        if (!remoteIp.startsWith("127.") && remoteIp != "::1" && remoteIp != "0:0:0:0:0:0:0:1") {
+                            val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                            val info = "$remoteIp · $timeFmt"
+                            lastClientInfo = info
+                            onClientAccepted(info)
+                        }
                         launch { handleClient(client) }
                     } catch (e: Exception) {
                         if (!socket.isClosed) {
@@ -99,23 +117,28 @@ class OllamaHttpServer(
         }
     }
 
-    fun selfCheckLocal(port: Int): Boolean {
+    fun selfCheckLocal(port: Int): Boolean = selfCheckHost("127.0.0.1", port).isSuccess
+
+    fun selfCheckHost(host: String, port: Int, timeoutMs: Int = 2000): Result<Long> {
+        val started = System.currentTimeMillis()
         return runCatching {
             Socket().use { test ->
-                test.connect(InetSocketAddress("127.0.0.1", port), 1500)
-                test.soTimeout = 1500
+                test.connect(InetSocketAddress(host, port), timeoutMs)
+                test.soTimeout = timeoutMs
                 val out = test.getOutputStream()
-                out.write("GET /api/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.write("GET /api/version HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 out.flush()
                 val firstLine = test.getInputStream().bufferedReader(Charsets.UTF_8).readLine().orEmpty()
-                firstLine.contains("200")
+                check(firstLine.contains("200")) { "HTTP-Antwort unerwartet: $firstLine" }
+                (System.currentTimeMillis() - started).coerceAtLeast(1L)
             }
-        }.getOrDefault(false)
+        }
     }
 
     fun stop() {
         isRunning = false
         boundEndpoint = null
+        boundPort = -1
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptJob?.cancel()
