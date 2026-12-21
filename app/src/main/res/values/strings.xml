@@ -64,7 +64,7 @@
     <string name="models_import_gguf">.gguf importieren</string>
     <string name="models_custom_url">URL-Download</string>
     <string name="models_installed_title">Installierte Modelle</string>
-    <string name="models_catalog_title">Empfohlene Mobil-Modelle (GGUF)</string>
+    <string name="models_catalog_title">Flaggschiff-, MoE- &amp; Mobil-Modelle (GGUF)</string>
     <string name="models_empty_title">Keine Modelle installiert</string>
     <string name="models_empty_subtitle">Lade ein kompaktes GGUF-Modell herunter oder importiere eine lokale .gguf-Datei vom Gerät.</string>
     <string name="models_load">Laden</string>
@@ -73,6 +73,7 @@
     <string name="models_loaded_mmap_badge">MMAP</string>
     <string name="models_oversize_badge">ÜBER RAM</string>
     <string name="models_load_mmap_action">Mit mmap laden</string>
+    <string name="models_blocked_ram_button">Zu groß für RAM</string>
     <string name="models_delete">Löschen</string>
     <string name="models_cancel">Abbrechen</string>
 

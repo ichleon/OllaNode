@@ -134,28 +134,76 @@ val BUILT_IN_SLASH_COMMANDS = listOf(
 
 val CURATED_MOBILE_MODELS = listOf(
     CatalogModel(
-        tag = "smollm2:135m",
-        title = "SmolLM2 135M Instruct",
-        family = "smollm2",
-        parameterSize = "135M",
-        quantization = "Q4_K_M",
-        approxSizeBytes = 105_000_000L,
-        recommendedRamGb = 2,
-        fileName = "SmolLM2-135M-Instruct-Q4_K_M.gguf",
-        downloadUrl = "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf",
-        description = "Ultra-leicht & sehr schnell — ideal zum sofortigen Testen auf jedem Smartphone."
+        tag = "qwen3:30b-a3b-iq2",
+        title = "Qwen3 30B-A3B Instruct (MoE)",
+        family = "qwen3",
+        parameterSize = "30B (3B aktiv)",
+        quantization = "IQ2_XXS",
+        approxSizeBytes = 8_128_000_000L, // ~7.57 GiB
+        recommendedRamGb = 12,
+        fileName = "Qwen_Qwen3-30B-A3B-Instruct-2507-IQ2_XXS.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF/resolve/main/Qwen_Qwen3-30B-A3B-Instruct-2507-IQ2_XXS.gguf",
+        description = "Flaggschiff-MoE: 30B Wissen, aber nur 3B aktive Parameter pro Token — stark & überraschend schnell auf 12-GB-Handys."
     ),
     CatalogModel(
-        tag = "qwen2.5:0.5b",
-        title = "Qwen2.5 0.5B Instruct",
+        tag = "qwen2.5:14b-iq4",
+        title = "Qwen2.5 14B Instruct (IQ4_XS)",
         family = "qwen2",
-        parameterSize = "0.5B",
+        parameterSize = "14B",
+        quantization = "IQ4_XS",
+        approxSizeBytes = 8_719_000_000L, // ~8.12 GiB
+        recommendedRamGb = 12,
+        fileName = "Qwen2.5-14B-Instruct-IQ4_XS.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-IQ4_XS.gguf",
+        description = "Leistungsstarkes 14B-Dense-Modell in kompakter 4-Bit-Imatrix-Quantisierung für 12-GB-Geräte."
+    ),
+    CatalogModel(
+        tag = "qwen2.5:14b-iq3",
+        title = "Qwen2.5 14B Instruct (IQ3_M)",
+        family = "qwen2",
+        parameterSize = "14B",
+        quantization = "IQ3_M",
+        approxSizeBytes = 7_430_000_000L, // ~6.92 GiB
+        recommendedRamGb = 10,
+        fileName = "Qwen2.5-14B-Instruct-IQ3_M.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-IQ3_M.gguf",
+        description = "Sehr gute 14B-Qualität mit mehr RAM-Puffer für stabilen Dauerbetrieb auf 10–12-GB-Smartphones."
+    ),
+    CatalogModel(
+        tag = "qwen2.5:7b",
+        title = "Qwen2.5 7B Instruct",
+        family = "qwen2",
+        parameterSize = "7B",
         quantization = "Q4_K_M",
-        approxSizeBytes = 398_000_000L,
-        recommendedRamGb = 3,
-        fileName = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-        description = "Starkes Deutsch & Code-Verständnis bei minimalem Speicherbedarf."
+        approxSizeBytes = 5_025_000_000L, // ~4.68 GiB
+        recommendedRamGb = 8,
+        fileName = "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        description = "Starker Allrounder für Deutsch, Code & Reasoning — idealer Sweet Spot für 8–12 GB RAM."
+    ),
+    CatalogModel(
+        tag = "qwen2.5:3b",
+        title = "Qwen2.5 3B Instruct",
+        family = "qwen2",
+        parameterSize = "3B",
+        quantization = "Q4_K_M",
+        approxSizeBytes = 2_072_000_000L, // ~1.93 GiB
+        recommendedRamGb = 4,
+        fileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+        description = "Schnell und deutlich fähiger als 0.5B/1B bei geringem RAM-Bedarf."
+    ),
+    CatalogModel(
+        tag = "qwen2.5:1.5b",
+        title = "Qwen2.5 1.5B Instruct",
+        family = "qwen2",
+        parameterSize = "1.5B",
+        quantization = "Q4_K_M",
+        approxSizeBytes = 1_120_000_000L,
+        recommendedRamGb = 4,
+        fileName = "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        description = "Kompakt und flott für schnelle Zusammenfassungen und Scripting."
     ),
     CatalogModel(
         tag = "llama3.2:1b",
@@ -170,16 +218,16 @@ val CURATED_MOBILE_MODELS = listOf(
         description = "Ausgewogene Qualität und Geschwindigkeit für moderne Mobilgeräte."
     ),
     CatalogModel(
-        tag = "qwen2.5:1.5b",
-        title = "Qwen2.5 1.5B Instruct",
+        tag = "qwen2.5:0.5b",
+        title = "Qwen2.5 0.5B Instruct",
         family = "qwen2",
-        parameterSize = "1.5B",
+        parameterSize = "0.5B",
         quantization = "Q4_K_M",
-        approxSizeBytes = 1_120_000_000L,
-        recommendedRamGb = 6,
-        fileName = "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
-        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
-        description = "Hohe Antwortqualität für komplexe Zusammenfassungen und Scripting."
+        approxSizeBytes = 398_000_000L,
+        recommendedRamGb = 3,
+        fileName = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        description = "Sehr geringes RAM-Profil zum schnellen Testen."
     ),
     CatalogModel(
         tag = "smollm2:360m",
@@ -191,6 +239,18 @@ val CURATED_MOBILE_MODELS = listOf(
         recommendedRamGb = 3,
         fileName = "SmolLM2-360M-Instruct-Q4_K_M.gguf",
         downloadUrl = "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf",
-        description = "Guter Kompromiss zwischen Geschwindigkeit und Kohärenz."
+        description = "Leichtgewicht für einfache Tests."
+    ),
+    CatalogModel(
+        tag = "smollm2:135m",
+        title = "SmolLM2 135M Instruct",
+        family = "smollm2",
+        parameterSize = "135M",
+        quantization = "Q4_K_M",
+        approxSizeBytes = 105_000_000L,
+        recommendedRamGb = 2,
+        fileName = "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+        downloadUrl = "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf",
+        description = "Ultra-leicht & sofort startklar auf jedem Smartphone."
     )
 )

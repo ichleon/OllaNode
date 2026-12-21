@@ -77,6 +77,8 @@ fun ModelsScreen(
     usedStorageBytes: Long,
     memorySnapshot: MemorySnapshot,
     requestedContextLength: Int,
+    lastCrashNotice: String?,
+    onDismissCrashNotice: () -> Unit,
     onLoadModel: (LocalModelEntity) -> Unit,
     onUnloadModel: () -> Unit,
     onDeleteModel: (LocalModelEntity) -> Unit,
@@ -101,6 +103,42 @@ fun ModelsScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Crash-guard recovery notice (shown only if previous native load was killed by OS)
+        if (!lastCrashNotice.isNullOrBlank()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "Crash-Schutz aktiviert",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = lastCrashNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onDismissCrashNotice,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("dismiss_crash_notice_button")
+                        ) {
+                            Text("Verstanden")
+                        }
+                    }
+                }
+            }
+        }
+
         // Storage & Action Bar
         item {
             TerminalCard {
@@ -244,10 +282,18 @@ fun ModelsScreen(
         items(CURATED_MOBILE_MODELS, key = { "cat_${it.tag}" }) { cat ->
             val alreadyInstalled = models.any { it.name.equals(cat.tag, ignoreCase = true) }
             val downloading = activeDownloads.containsKey(cat.tag)
+            val catPlan = remember(cat.approxSizeBytes, requestedContextLength, memorySnapshot) {
+                MemoryBudgetPlanner.planLoad(
+                    modelSizeBytes = cat.approxSizeBytes,
+                    requestedContextLength = requestedContextLength,
+                    snapshot = memorySnapshot
+                )
+            }
             CatalogModelCard(
                 model = cat,
                 alreadyInstalled = alreadyInstalled,
                 isDownloading = downloading,
+                fitPlan = catPlan,
                 onDownload = { onDownloadCatalog(cat) }
             )
         }
@@ -290,11 +336,15 @@ fun ModelsScreen(
     }
 
     oversizeLoadCandidate?.let { (candidate, plan) ->
+        val blocked = !plan.canAttemptLoad
+        val tip = remember(plan.safeTotalBudgetBytes) {
+            MemoryBudgetPlanner.recommendedMaxModelHint(plan.safeTotalBudgetBytes)
+        }
         AlertDialog(
             onDismissRequest = { oversizeLoadCandidate = null },
             title = {
                 Text(
-                    if (plan.exceedsTotalBudget) "Modell größer als RAM-Budget"
+                    if (blocked) "Nicht ladbar (über RAM-Limit)"
                     else "Wenig freier Arbeitsspeicher"
                 )
             },
@@ -305,40 +355,60 @@ fun ModelsScreen(
                         style = MonoStyles.LogLine,
                         color = MaterialTheme.colorScheme.secondary
                     )
-                    Text(
-                        text = "OllaNode wechselt automatisch in den Low-RAM-Streaming-Modus: ${plan.shortLabel}, mlock deaktiviert (Dateiseiten statt komplettem RAM-Load).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    if (plan.isExtremeOverflow) {
+                    if (blocked) {
                         Text(
-                            text = "Warnung: Das Modell ist größer als der gesamte physische RAM. Da Smartphones keinen großen Desktop-Swap besitzen, kann Android die App trotz mmap beenden oder stark verlangsamen. Empfehlung: kleinere Quantisierung (z. B. Q4_K_M / IQ3_M) nutzen.",
+                            text = "Um einen harten App-Absturz (SIGKILL) zu verhindern, blockiert OllaNode das Laden dieses Modells. Selbst mit mmap lädt llama.cpp zusätzliche CPU_REPACK- und Arbeits-Puffer in den RAM, und Android hat keinen großen Desktop-Swap.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            text = "Empfehlung für dieses Gerät: $tip.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    } else {
+                        Text(
+                            text = "Das Modell passt grundsätzlich in deinen Geräte-RAM (${formatBytes(plan.safeTotalBudgetBytes)} Budget), übersteigt aber den aktuell freien RAM. OllaNode lädt es im Sparmodus: ${plan.shortLabel}, mlock deaktiviert.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Tipp: Schließe vorher andere Apps im Hintergrund, damit Android mehr RAM freigibt.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        oversizeLoadCandidate = null
-                        onLoadModel(candidate)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (plan.isExtremeOverflow) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.tertiary,
-                        contentColor = if (plan.isExtremeOverflow) MaterialTheme.colorScheme.onError
-                        else MaterialTheme.colorScheme.onTertiary
-                    ),
-                    modifier = Modifier.testTag("confirm_mmap_load_button")
-                ) {
-                    Text(stringResource(R.string.models_load_mmap_action))
+                if (blocked) {
+                    Button(
+                        onClick = { oversizeLoadCandidate = null },
+                        modifier = Modifier.testTag("ack_blocked_ram_button")
+                    ) {
+                        Text(stringResource(R.string.action_close))
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            oversizeLoadCandidate = null
+                            onLoadModel(candidate)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.tertiary,
+                            contentColor = MaterialTheme.colorScheme.onTertiary
+                        ),
+                        modifier = Modifier.testTag("confirm_mmap_load_button")
+                    ) {
+                        Text(stringResource(R.string.models_load_mmap_action))
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { oversizeLoadCandidate = null }) {
-                    Text(stringResource(R.string.action_cancel))
+                if (!blocked) {
+                    TextButton(onClick = { oversizeLoadCandidate = null }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
                 }
             }
         )
@@ -511,22 +581,29 @@ private fun InstalledModelCard(
                 Text(stringResource(R.string.models_unload))
             }
         } else {
+            val isBlocked = !plannedLoad.canAttemptLoad
             Button(
                 onClick = onLoad,
-                colors = if (plannedLoad.exceedsTotalBudget) {
-                    ButtonDefaults.buttonColors(
+                colors = when {
+                    isBlocked -> ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                    plannedLoad.exceedsAvailableBudget -> ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.tertiaryContainer,
                         contentColor = MaterialTheme.colorScheme.tertiary
                     )
-                } else {
-                    ButtonDefaults.buttonColors()
+                    else -> ButtonDefaults.buttonColors()
                 },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Text(
-                    if (willUseMmap) stringResource(R.string.models_load_mmap_action)
-                    else stringResource(R.string.models_load)
+                    when {
+                        isBlocked -> stringResource(R.string.models_blocked_ram_button)
+                        willUseMmap -> stringResource(R.string.models_load_mmap_action)
+                        else -> stringResource(R.string.models_load)
+                    }
                 )
             }
         }
@@ -538,8 +615,27 @@ private fun CatalogModelCard(
     model: CatalogModel,
     alreadyInstalled: Boolean,
     isDownloading: Boolean,
+    fitPlan: ModelLoadPlan,
     onDownload: () -> Unit
 ) {
+    val (fitLabel, fitColor, fitBg) = when (fitPlan.mode) {
+        ModelLoadMode.STANDARD_RAM -> Triple(
+            "✓ RAM",
+            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.primaryContainer
+        )
+        ModelLoadMode.LOW_RAM_MMAP -> Triple(
+            "✓ mmap",
+            MaterialTheme.colorScheme.tertiary,
+            MaterialTheme.colorScheme.tertiaryContainer
+        )
+        ModelLoadMode.BLOCKED_EXCEEDS_RAM -> Triple(
+            "> RAM",
+            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer
+        )
+    }
+
     TerminalCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -558,16 +654,34 @@ private fun CatalogModelCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = "~${formatBytes(model.approxSizeBytes)}",
-                    style = MonoStyles.CodeBadge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = "~${formatBytes(model.approxSizeBytes)}",
+                        style = MonoStyles.CodeBadge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+                if (fitPlan.totalRamBytes > 0L) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = fitBg
+                    ) {
+                        Text(
+                            text = fitLabel,
+                            style = MonoStyles.CodeBadge,
+                            color = fitColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
         }
         Spacer(Modifier.height(6.dp))

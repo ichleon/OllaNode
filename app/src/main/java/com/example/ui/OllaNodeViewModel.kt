@@ -41,6 +41,7 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     val isGenerating: StateFlow<Boolean> = engine.isGenerating
     val loadedModel: StateFlow<LocalModelEntity?> = engine.loadedModel
     val activeLoadPlan: StateFlow<com.example.engine.ModelLoadPlan?> = engine.activeLoadPlan
+    val lastCrashNotice: StateFlow<String?> = engine.lastCrashNotice
     val activeDownloads: StateFlow<Map<String, DownloadProgress>> = downloader.activeDownloads
 
     val models: StateFlow<List<LocalModelEntity>> = repository.models
@@ -408,6 +409,10 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     fun usedStorageBytes(): Long = downloader.usedStorageBytes()
     fun readMemorySnapshot(): com.example.engine.MemorySnapshot =
         com.example.engine.MemoryBudgetPlanner.readSnapshot(app)
+
+    fun dismissCrashNotice() {
+        engine.dismissCrashNotice()
+    }
 
     fun downloadCatalogModel(model: CatalogModel) {
         viewModelScope.launch {

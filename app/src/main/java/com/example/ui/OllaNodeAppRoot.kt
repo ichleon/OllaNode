@@ -96,6 +96,7 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
     val models by viewModel.models.collectAsStateWithLifecycle()
     val loadedModel by viewModel.loadedModel.collectAsStateWithLifecycle()
     val activeLoadPlan by viewModel.activeLoadPlan.collectAsStateWithLifecycle()
+    val lastCrashNotice by viewModel.lastCrashNotice.collectAsStateWithLifecycle()
     val loadingModelId by viewModel.loadingModelId.collectAsStateWithLifecycle()
     val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
     val entries by viewModel.terminalEntries.collectAsStateWithLifecycle()
@@ -356,6 +357,8 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                                 usedStorageBytes = viewModel.usedStorageBytes(),
                                 memorySnapshot = memorySnapshot,
                                 requestedContextLength = settings.contextSize,
+                                lastCrashNotice = lastCrashNotice,
+                                onDismissCrashNotice = viewModel::dismissCrashNotice,
                                 onLoadModel = viewModel::loadModel,
                                 onUnloadModel = viewModel::unloadModel,
                                 onDeleteModel = viewModel::deleteModel,

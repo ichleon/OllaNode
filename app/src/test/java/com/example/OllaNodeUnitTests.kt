@@ -97,7 +97,7 @@ class OllaNodeUnitTests {
     }
 
     @Test
-    fun memoryBudgetSwitchesToLowRamMmapWhenExceedingMaxMinus15Gb() {
+    fun memoryBudgetBlocksModelWhenExceedingMaxMinus15Gb() {
         val gb = 1024L * 1024L * 1024L
         val snapshot = com.example.engine.MemorySnapshot(totalRamBytes = 12L * gb, availableRamBytes = 8L * gb)
         // 20 GB model on 12 GB device (safe budget = 10.5 GB)
@@ -106,30 +106,47 @@ class OllaNodeUnitTests {
             requestedContextLength = 4096,
             snapshot = snapshot
         )
-        assertEquals(com.example.engine.ModelLoadMode.LOW_RAM_MMAP, plan.mode)
-        assertTrue(plan.useMmap)
+        assertEquals(com.example.engine.ModelLoadMode.BLOCKED_EXCEEDS_RAM, plan.mode)
+        assertEquals(false, plan.canAttemptLoad)
         assertEquals(false, plan.useMlock)
         assertTrue(plan.exceedsTotalBudget)
         assertTrue(plan.isExtremeOverflow)
-        assertEquals(512, plan.effectiveContextLength)
-        assertEquals(128, plan.batchSize)
+        assertTrue(com.example.engine.MemoryBudgetPlanner.recommendedMaxModelHint(snapshot.safeTotalBudgetBytes).contains("30B-A3B"))
     }
 
     @Test
     fun memoryBudgetSwitchesToMmapWhenAvailableRamIsLow() {
         val gb = 1024L * 1024L * 1024L
         val snapshot = com.example.engine.MemorySnapshot(totalRamBytes = 12L * gb, availableRamBytes = 5L * gb)
-        // 7 GB fits under 10.5 GB total budget, but exceeds 4.5 GB currently free budget
+        // 7.6 GB (e.g. Qwen3-30B-A3B IQ2_XXS) fits under 10.5 GB total budget (>65%), uses tight Ctx 512 / Batch 128
         val plan = com.example.engine.MemoryBudgetPlanner.planLoad(
-            modelSizeBytes = 7L * gb,
+            modelSizeBytes = (7.6 * gb).toLong(),
             requestedContextLength = 4096,
             snapshot = snapshot
         )
         assertEquals(com.example.engine.ModelLoadMode.LOW_RAM_MMAP, plan.mode)
+        assertTrue(plan.canAttemptLoad)
         assertTrue(plan.useMmap)
         assertEquals(false, plan.useMlock)
         assertEquals(false, plan.exceedsTotalBudget)
         assertTrue(plan.exceedsAvailableBudget)
+        assertEquals(512, plan.effectiveContextLength)
+        assertEquals(128, plan.batchSize)
+    }
+
+    @Test
+    fun memoryBudgetUsesModerateMmapForMediumModelWithLowFreeRam() {
+        val gb = 1024L * 1024L * 1024L
+        val snapshot = com.example.engine.MemorySnapshot(totalRamBytes = 12L * gb, availableRamBytes = 4L * gb)
+        // 4.7 GB (Qwen2.5-7B Q4_K_M) is under 65% of 10.5 GB budget -> Ctx 1024 / Batch 256
+        val plan = com.example.engine.MemoryBudgetPlanner.planLoad(
+            modelSizeBytes = (4.7 * gb).toLong(),
+            requestedContextLength = 4096,
+            snapshot = snapshot
+        )
+        assertEquals(com.example.engine.ModelLoadMode.LOW_RAM_MMAP, plan.mode)
+        assertTrue(plan.canAttemptLoad)
+        assertTrue(plan.useMmap)
         assertEquals(1024, plan.effectiveContextLength)
         assertEquals(256, plan.batchSize)
     }
