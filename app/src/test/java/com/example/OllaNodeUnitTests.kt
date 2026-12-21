@@ -78,4 +78,59 @@ class OllaNodeUnitTests {
         assertEquals("Antworte knapp.", sys)
         assertEquals("User: Hallo", prompt)
     }
+
+    @Test
+    fun memoryBudgetUsesStandardModeWhenModelFits() {
+        val gb = 1024L * 1024L * 1024L
+        val snapshot = com.example.engine.MemorySnapshot(totalRamBytes = 12L * gb, availableRamBytes = 7L * gb)
+        val plan = com.example.engine.MemoryBudgetPlanner.planLoad(
+            modelSizeBytes = 2L * gb,
+            requestedContextLength = 2048,
+            snapshot = snapshot
+        )
+        assertEquals(com.example.engine.ModelLoadMode.STANDARD_RAM, plan.mode)
+        assertEquals(false, plan.useMmap)
+        assertEquals(false, plan.useMlock)
+        assertEquals(2048, plan.effectiveContextLength)
+        assertEquals(512, plan.batchSize)
+        assertEquals(false, plan.exceedsTotalBudget)
+    }
+
+    @Test
+    fun memoryBudgetSwitchesToLowRamMmapWhenExceedingMaxMinus15Gb() {
+        val gb = 1024L * 1024L * 1024L
+        val snapshot = com.example.engine.MemorySnapshot(totalRamBytes = 12L * gb, availableRamBytes = 8L * gb)
+        // 20 GB model on 12 GB device (safe budget = 10.5 GB)
+        val plan = com.example.engine.MemoryBudgetPlanner.planLoad(
+            modelSizeBytes = 20L * gb,
+            requestedContextLength = 4096,
+            snapshot = snapshot
+        )
+        assertEquals(com.example.engine.ModelLoadMode.LOW_RAM_MMAP, plan.mode)
+        assertTrue(plan.useMmap)
+        assertEquals(false, plan.useMlock)
+        assertTrue(plan.exceedsTotalBudget)
+        assertTrue(plan.isExtremeOverflow)
+        assertEquals(512, plan.effectiveContextLength)
+        assertEquals(128, plan.batchSize)
+    }
+
+    @Test
+    fun memoryBudgetSwitchesToMmapWhenAvailableRamIsLow() {
+        val gb = 1024L * 1024L * 1024L
+        val snapshot = com.example.engine.MemorySnapshot(totalRamBytes = 12L * gb, availableRamBytes = 5L * gb)
+        // 7 GB fits under 10.5 GB total budget, but exceeds 4.5 GB currently free budget
+        val plan = com.example.engine.MemoryBudgetPlanner.planLoad(
+            modelSizeBytes = 7L * gb,
+            requestedContextLength = 4096,
+            snapshot = snapshot
+        )
+        assertEquals(com.example.engine.ModelLoadMode.LOW_RAM_MMAP, plan.mode)
+        assertTrue(plan.useMmap)
+        assertEquals(false, plan.useMlock)
+        assertEquals(false, plan.exceedsTotalBudget)
+        assertTrue(plan.exceedsAvailableBudget)
+        assertEquals(1024, plan.effectiveContextLength)
+        assertEquals(256, plan.batchSize)
+    }
 }

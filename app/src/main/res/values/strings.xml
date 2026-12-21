@@ -70,6 +70,9 @@
     <string name="models_load">Laden</string>
     <string name="models_unload">Entladen</string>
     <string name="models_loaded_badge">IM RAM</string>
+    <string name="models_loaded_mmap_badge">MMAP</string>
+    <string name="models_oversize_badge">ÜBER RAM</string>
+    <string name="models_load_mmap_action">Mit mmap laden</string>
     <string name="models_delete">Löschen</string>
     <string name="models_cancel">Abbrechen</string>
 

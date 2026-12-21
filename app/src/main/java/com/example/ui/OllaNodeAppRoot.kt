@@ -95,6 +95,7 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val models by viewModel.models.collectAsStateWithLifecycle()
     val loadedModel by viewModel.loadedModel.collectAsStateWithLifecycle()
+    val activeLoadPlan by viewModel.activeLoadPlan.collectAsStateWithLifecycle()
     val loadingModelId by viewModel.loadingModelId.collectAsStateWithLifecycle()
     val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
     val entries by viewModel.terminalEntries.collectAsStateWithLifecycle()
@@ -341,21 +342,29 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                             onToast = viewModel::emitToast
                         )
 
-                        OllaTab.MODELS -> ModelsScreen(
-                            models = models,
-                            loadedModel = loadedModel,
-                            loadingModelId = loadingModelId,
-                            activeDownloads = activeDownloads,
-                            availableStorageBytes = viewModel.availableStorageBytes(),
-                            usedStorageBytes = viewModel.usedStorageBytes(),
-                            onLoadModel = viewModel::loadModel,
-                            onUnloadModel = viewModel::unloadModel,
-                            onDeleteModel = viewModel::deleteModel,
-                            onDownloadCatalog = viewModel::downloadCatalogModel,
-                            onDownloadCustomUrl = viewModel::downloadCustomUrl,
-                            onCancelDownload = viewModel::cancelDownload,
-                            onImportSafUri = viewModel::importSafModel
-                        )
+                        OllaTab.MODELS -> {
+                            val memorySnapshot = remember(runtime.ramUsedMb, runtime.ramTotalMb, models) {
+                                viewModel.readMemorySnapshot()
+                            }
+                            ModelsScreen(
+                                models = models,
+                                loadedModel = loadedModel,
+                                activeLoadPlan = activeLoadPlan,
+                                loadingModelId = loadingModelId,
+                                activeDownloads = activeDownloads,
+                                availableStorageBytes = viewModel.availableStorageBytes(),
+                                usedStorageBytes = viewModel.usedStorageBytes(),
+                                memorySnapshot = memorySnapshot,
+                                requestedContextLength = settings.contextSize,
+                                onLoadModel = viewModel::loadModel,
+                                onUnloadModel = viewModel::unloadModel,
+                                onDeleteModel = viewModel::deleteModel,
+                                onDownloadCatalog = viewModel::downloadCatalogModel,
+                                onDownloadCustomUrl = viewModel::downloadCustomUrl,
+                                onCancelDownload = viewModel::cancelDownload,
+                                onImportSafUri = viewModel::importSafModel
+                            )
+                        }
 
                         OllaTab.LOGS -> LogsScreen(
                             logs = logs,
