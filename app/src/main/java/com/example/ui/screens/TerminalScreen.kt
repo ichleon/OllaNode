@@ -4,6 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -11,6 +15,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +43,7 @@ import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -66,9 +72,15 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -76,6 +88,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import com.example.R
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.PromptSnippetEntity
@@ -111,7 +124,28 @@ fun TerminalScreen(
     var inputText by remember { mutableStateOf("") }
     var showParamsSheet by remember { mutableStateOf(false) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    var autoScrollEnabled by remember { mutableStateOf(true) }
+    val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
+    val isAtBottom by remember {
+        derivedStateOf { !listState.canScrollForward }
+    }
+    val showJumpToBottom by remember {
+        derivedStateOf { !autoScrollEnabled && !isAtBottom }
+    }
+    val bottomAnchorIndex = entries.size + (if (isGenerating) 1 else 0)
+
+    val scrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f) {
+                    autoScrollEnabled = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
 
     val showSlashSuggestions by remember(inputText) {
         derivedStateOf { inputText.startsWith("/") && !inputText.contains(" ") }
@@ -123,10 +157,35 @@ fun TerminalScreen(
         }
     }
 
-    LaunchedEffect(entries.size, streamingText.length) {
-        val total = entries.size + if (isGenerating) 1 else 0
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
+    LaunchedEffect(isUserDragging, listState.isScrollInProgress, isAtBottom) {
+        if (!isUserDragging && !listState.isScrollInProgress && isAtBottom) {
+            autoScrollEnabled = true
+        }
+    }
+
+    val lastEntry = entries.lastOrNull()
+    LaunchedEffect(lastEntry?.id, isGenerating) {
+        if (lastEntry != null && (lastEntry.role == "user" || lastEntry.role == "command")) {
+            autoScrollEnabled = true
+        }
+        val hasItems = entries.isNotEmpty() || isGenerating
+        if (autoScrollEnabled && hasItems && !isUserDragging && !listState.isScrollInProgress) {
+            listState.scrollToItem(bottomAnchorIndex)
+        }
+    }
+
+    LaunchedEffect(listState, isGenerating, autoScrollEnabled, isUserDragging) {
+        if (!isGenerating || !autoScrollEnabled || isUserDragging) return@LaunchedEffect
+        snapshotFlow {
+            Triple(
+                listState.layoutInfo.totalItemsCount,
+                listState.canScrollForward,
+                listState.isScrollInProgress
+            )
+        }.collect { (total, canScrollForward, isScrolling) ->
+            if (total > 0 && canScrollForward && !isScrolling && !isUserDragging) {
+                listState.scrollToItem(total - 1)
+            }
         }
     }
 
@@ -256,8 +315,10 @@ fun TerminalScreen(
             } else {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(scrollConnection),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 2.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(entries, key = { it.id }) { entry ->
@@ -273,6 +334,42 @@ fun TerminalScreen(
                                 modelName = loadedModel?.name.orEmpty()
                             )
                         }
+                    }
+                    // Anchor at the end so scrollToItem always lands at the bottom of tall streaming bubbles
+                    item(key = "bottom_anchor") {
+                        Spacer(modifier = Modifier.height(1.dp))
+                    }
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showJumpToBottom,
+                    enter = fadeIn() + scaleIn(),
+                    exit = fadeOut() + scaleOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 12.dp)
+                ) {
+                    FilledIconButton(
+                        onClick = {
+                            autoScrollEnabled = true
+                            coroutineScope.launch {
+                                val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                listState.animateScrollToItem(target)
+                            }
+                        },
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("terminal_scroll_to_bottom_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = stringResource(R.string.terminal_scroll_to_bottom),
+                            modifier = Modifier.size(24.dp)
+                        )
                     }
                 }
             }
@@ -341,6 +438,7 @@ fun TerminalScreen(
                     keyboardActions = KeyboardActions(
                         onSend = {
                             if (inputText.isNotBlank() && !isGenerating) {
+                                autoScrollEnabled = true
                                 onSendInput(inputText)
                                 inputText = ""
                             }
@@ -373,6 +471,7 @@ fun TerminalScreen(
                     FilledIconButton(
                         onClick = {
                             if (inputText.isNotBlank()) {
+                                autoScrollEnabled = true
                                 onSendInput(inputText)
                                 inputText = ""
                             }

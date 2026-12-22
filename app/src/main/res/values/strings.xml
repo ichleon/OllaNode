@@ -59,6 +59,7 @@
     <string name="terminal_snippets">Snippets</string>
     <string name="terminal_export">Export</string>
     <string name="terminal_clear">Leeren</string>
+    <string name="terminal_scroll_to_bottom">Nach unten scrollen</string>
 
     <!-- Models Screen -->
     <string name="models_import_gguf">.gguf importieren</string>
