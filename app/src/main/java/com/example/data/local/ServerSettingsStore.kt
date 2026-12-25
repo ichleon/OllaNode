@@ -34,7 +34,15 @@ class ServerSettingsStore(context: Context) {
             contextSize = prefs.getInt(KEY_CONTEXT, 2048).coerceIn(512, 8192),
             threads = prefs.getInt(KEY_THREADS, defaultThreads).coerceIn(1, 12),
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, null)
-                ?: ServerSettings().systemPrompt
+                ?: ServerSettings().systemPrompt,
+            voiceLanguageTag = prefs.getString(KEY_VOICE_LANG, "de-DE") ?: "de-DE",
+            voiceEnginePackage = prefs.getString(KEY_VOICE_ENGINE, "") ?: "",
+            voiceTtsName = prefs.getString(KEY_VOICE_TTS_NAME, "") ?: "",
+            voiceSpeechRate = prefs.getFloat(KEY_VOICE_RATE, 1.0f).coerceIn(0.6f, 1.6f),
+            voiceSpeechPitch = prefs.getFloat(KEY_VOICE_PITCH, 1.0f).coerceIn(0.7f, 1.4f),
+            voicePreferOfflineStt = prefs.getBoolean(KEY_VOICE_OFFLINE_STT, true),
+            voiceAutoListen = prefs.getBoolean(KEY_VOICE_AUTO_LISTEN, true),
+            voiceSpeakTerminalReplies = prefs.getBoolean(KEY_VOICE_SPEAK_TERMINAL, false)
         )
     }
 
@@ -54,6 +62,14 @@ class ServerSettingsStore(context: Context) {
             .putInt(KEY_CONTEXT, next.contextSize.coerceIn(512, 8192))
             .putInt(KEY_THREADS, next.threads.coerceIn(1, 12))
             .putString(KEY_SYSTEM_PROMPT, next.systemPrompt)
+            .putString(KEY_VOICE_LANG, next.voiceLanguageTag)
+            .putString(KEY_VOICE_ENGINE, next.voiceEnginePackage)
+            .putString(KEY_VOICE_TTS_NAME, next.voiceTtsName)
+            .putFloat(KEY_VOICE_RATE, next.voiceSpeechRate.coerceIn(0.6f, 1.6f))
+            .putFloat(KEY_VOICE_PITCH, next.voiceSpeechPitch.coerceIn(0.7f, 1.4f))
+            .putBoolean(KEY_VOICE_OFFLINE_STT, next.voicePreferOfflineStt)
+            .putBoolean(KEY_VOICE_AUTO_LISTEN, next.voiceAutoListen)
+            .putBoolean(KEY_VOICE_SPEAK_TERMINAL, next.voiceSpeakTerminalReplies)
             .apply()
         _settings.value = next
     }
@@ -90,5 +106,13 @@ class ServerSettingsStore(context: Context) {
         private const val KEY_CONTEXT = "context_size"
         private const val KEY_THREADS = "threads"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
+        private const val KEY_VOICE_LANG = "voice_language_tag"
+        private const val KEY_VOICE_ENGINE = "voice_engine_package"
+        private const val KEY_VOICE_TTS_NAME = "voice_tts_name"
+        private const val KEY_VOICE_RATE = "voice_speech_rate"
+        private const val KEY_VOICE_PITCH = "voice_speech_pitch"
+        private const val KEY_VOICE_OFFLINE_STT = "voice_prefer_offline_stt"
+        private const val KEY_VOICE_AUTO_LISTEN = "voice_auto_listen"
+        private const val KEY_VOICE_SPEAK_TERMINAL = "voice_speak_terminal_replies"
     }
 }

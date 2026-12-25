@@ -60,6 +60,27 @@
     <string name="terminal_export">Export</string>
     <string name="terminal_clear">Leeren</string>
     <string name="terminal_scroll_to_bottom">Nach unten scrollen</string>
+    <string name="terminal_voice_mode">Sprachmodus</string>
+    <string name="terminal_dictate">Diktieren</string>
+    <string name="terminal_dictate_stop">Diktat stoppen</string>
+    <string name="terminal_read_aloud">Vorlesen</string>
+    <string name="terminal_read_stop">Vorlesen stoppen</string>
+    <string name="terminal_auto_speak">Antworten automatisch vorlesen</string>
+
+    <!-- Voice Mode & Settings -->
+    <string name="voice_title">Lokaler Sprachmodus</string>
+    <string name="voice_settings_title">Sprach- &amp; Voice-Einstellungen</string>
+    <string name="voice_settings_open">Spracheinstellungen</string>
+    <string name="voice_phase_idle">Tippe auf den Orb zum Sprechen</string>
+    <string name="voice_phase_listening">Ich höre zu…</string>
+    <string name="voice_phase_thinking">Generiere lokal…</string>
+    <string name="voice_phase_speaking">Spricht… (tippen zum Unterbrechen)</string>
+    <string name="voice_phase_error">Sprachfehler</string>
+    <string name="voice_test_button">Stimme testen</string>
+    <string name="voice_install_data">Sprachpakete installieren</string>
+    <string name="voice_grant_mic">Mikrofon erlauben</string>
+    <string name="voice_open_models">Modell laden</string>
+    <string name="voice_orb_cd">Sprachsteuerung starten oder stoppen</string>
 
     <!-- Models Screen -->
     <string name="models_import_gguf">.gguf importieren</string>

@@ -68,6 +68,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.ServerStatus
 import com.example.engine.NetworkInfoProvider
+import com.example.engine.VoiceCaptureMode
+import com.example.engine.VoicePhase
+import com.example.ui.components.VoiceOverlay
+import com.example.ui.components.VoiceSettingsSheet
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.screens.ServerScreen
@@ -104,12 +108,48 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
     val snippets by viewModel.snippets.collectAsStateWithLifecycle()
     val logs by viewModel.requestLogs.collectAsStateWithLifecycle()
+    val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val lastVoiceReply by viewModel.lastVoiceReply.collectAsStateWithLifecycle()
+    var showVoiceSettings by remember { mutableStateOf(false) }
+    var pendingMicMode by remember { mutableStateOf(VoiceCaptureMode.NONE) }
+
+    fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val mode = pendingMicMode
+        pendingMicMode = VoiceCaptureMode.NONE
+        viewModel.onMicPermissionChanged(granted, mode)
+    }
+
+    fun requestMicFor(mode: VoiceCaptureMode) {
+        if (hasMicPermission()) {
+            viewModel.onMicPermissionChanged(true, mode)
+        } else {
+            pendingMicMode = mode
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun launchInstallTtsData() {
+        runCatching {
+            context.startActivity(viewModel.openInstallTtsDataIntent())
+        }.onFailure {
+            viewModel.emitToast("Kein Installer für TTS-Sprachdaten auf diesem Gerät gefunden.")
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshSystemStatus()
+                viewModel.voiceEngine.refreshAvailability(settings)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -332,9 +372,34 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                             loadedModel = loadedModel,
                             settings = settings,
                             snippets = snippets,
-                            onSendInput = viewModel::sendTerminalInput,
+                            voiceState = voiceState,
+                            dictationEvents = viewModel.dictationTextEvents,
+                            onSendInput = { viewModel.sendTerminalInput(it) },
                             onStopGeneration = viewModel::stopGeneration,
                             onSaveParams = viewModel::updateInferenceParams,
+                            onAutoSpeakChanged = viewModel::setVoiceSpeakTerminalReplies,
+                            onOpenVoiceMode = {
+                                val granted = hasMicPermission()
+                                viewModel.openVoiceOverlay(granted)
+                                if (!granted) {
+                                    pendingMicMode = VoiceCaptureMode.CONVERSATION
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            onOpenVoiceSettings = {
+                                viewModel.voiceEngine.refreshAvailability(settings)
+                                showVoiceSettings = true
+                            },
+                            onToggleDictation = {
+                                if (voiceState.phase == VoicePhase.LISTENING &&
+                                    voiceState.captureMode == VoiceCaptureMode.DICTATION
+                                ) {
+                                    viewModel.stopDictation()
+                                } else {
+                                    requestMicFor(VoiceCaptureMode.DICTATION)
+                                }
+                            },
+                            onToggleSpeakEntry = viewModel::toggleSpeakEntry,
                             onAddSnippet = viewModel::addSnippet,
                             onDeleteSnippet = viewModel::deleteSnippet,
                             onExportMarkdown = viewModel::exportTerminalMarkdown,
@@ -377,6 +442,50 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                     }
                 }
             }
+        }
+
+        if (voiceState.isOverlayOpen) {
+            VoiceOverlay(
+                voiceState = voiceState,
+                settings = settings,
+                loadedModel = loadedModel,
+                streamingText = streamingText,
+                lastAssistantReply = lastVoiceReply,
+                onOrbClick = {
+                    val granted = hasMicPermission()
+                    if (!granted) {
+                        requestMicFor(VoiceCaptureMode.CONVERSATION)
+                    } else {
+                        viewModel.onVoiceOrbClicked(true)
+                    }
+                },
+                onStopAll = viewModel::stopAllVoiceActivity,
+                onClose = viewModel::closeVoiceOverlay,
+                onOpenSettings = {
+                    viewModel.voiceEngine.refreshAvailability(settings)
+                    showVoiceSettings = true
+                },
+                onOpenModels = {
+                    viewModel.closeVoiceOverlay()
+                    currentTab = OllaTab.MODELS
+                },
+                onRequestMicPermission = {
+                    requestMicFor(VoiceCaptureMode.CONVERSATION)
+                },
+                onInstallTtsData = ::launchInstallTtsData
+            )
+        }
+
+        if (showVoiceSettings) {
+            VoiceSettingsSheet(
+                settings = settings,
+                voiceState = voiceState,
+                onDismiss = { showVoiceSettings = false },
+                onApply = viewModel::updateVoiceSettings,
+                onPreviewEngineOrLang = viewModel::previewVoiceEngineOrLanguage,
+                onTestVoice = viewModel::testVoice,
+                onInstallTtsData = ::launchInstallTtsData
+            )
         }
     }
 }

@@ -34,17 +34,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
@@ -52,6 +57,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +68,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -88,6 +95,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import com.example.R
 import com.example.data.local.LocalModelEntity
@@ -95,6 +104,9 @@ import com.example.data.local.PromptSnippetEntity
 import com.example.data.local.TerminalEntryEntity
 import com.example.data.model.BUILT_IN_SLASH_COMMANDS
 import com.example.data.model.ServerSettings
+import com.example.engine.VoiceCaptureMode
+import com.example.engine.VoicePhase
+import com.example.engine.VoiceUiState
 import com.example.ui.components.EmptyTerminalState
 import com.example.ui.formatClock
 import com.example.ui.theme.MonoStyles
@@ -109,9 +121,16 @@ fun TerminalScreen(
     loadedModel: LocalModelEntity?,
     settings: ServerSettings,
     snippets: List<PromptSnippetEntity>,
+    voiceState: VoiceUiState = VoiceUiState(),
+    dictationEvents: Flow<String> = emptyFlow(),
     onSendInput: (String) -> Unit,
     onStopGeneration: () -> Unit,
     onSaveParams: (Float, Float, Int, Int, Int, Int, String) -> Unit,
+    onAutoSpeakChanged: (Boolean) -> Unit = {},
+    onOpenVoiceMode: () -> Unit = {},
+    onOpenVoiceSettings: () -> Unit = {},
+    onToggleDictation: () -> Unit = {},
+    onToggleSpeakEntry: (TerminalEntryEntity) -> Unit = {},
     onAddSnippet: (title: String, alias: String, content: String) -> Unit,
     onDeleteSnippet: (Long) -> Unit,
     onExportMarkdown: () -> Unit,
@@ -124,8 +143,18 @@ fun TerminalScreen(
     var inputText by remember { mutableStateOf("") }
     var showParamsSheet by remember { mutableStateOf(false) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
+    val isDictating = voiceState.phase == VoicePhase.LISTENING &&
+        voiceState.captureMode == VoiceCaptureMode.DICTATION
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    LaunchedEffect(dictationEvents) {
+        dictationEvents.collect { text ->
+            if (text.isNotBlank()) {
+                inputText = text
+            }
+        }
+    }
     var autoScrollEnabled by remember { mutableStateOf(true) }
     val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
     val isAtBottom by remember {
@@ -209,7 +238,7 @@ fun TerminalScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
@@ -242,6 +271,17 @@ fun TerminalScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+                IconButton(
+                    onClick = onOpenVoiceMode,
+                    modifier = Modifier.testTag("terminal_voice_mode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.GraphicEq,
+                        contentDescription = stringResource(R.string.terminal_voice_mode),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
                 IconButton(
                     onClick = { showParamsSheet = true },
@@ -322,9 +362,13 @@ fun TerminalScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(entries, key = { it.id }) { entry ->
+                        val isSpeakingThis = voiceState.speakingEntryId == entry.id &&
+                            voiceState.phase == VoicePhase.SPEAKING
                         TerminalEntryRow(
                             entry = entry,
-                            onCopy = { copyText(entry.content) }
+                            isSpeaking = isSpeakingThis,
+                            onCopy = { copyText(entry.content) },
+                            onToggleSpeak = { onToggleSpeakEntry(entry) }
                         )
                     }
                     if (isGenerating) {
@@ -450,6 +494,27 @@ fun TerminalScreen(
                         .testTag("terminal_prompt_input")
                 )
 
+                FilledTonalIconButton(
+                    onClick = onToggleDictation,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = if (isDictating) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (isDictating) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.secondary
+                    ),
+                    modifier = Modifier
+                        .size(50.dp)
+                        .testTag("terminal_mic_button")
+                ) {
+                    Icon(
+                        imageVector = if (isDictating) Icons.Default.Stop else Icons.Default.Mic,
+                        contentDescription = stringResource(
+                            if (isDictating) R.string.terminal_dictate_stop else R.string.terminal_dictate
+                        ),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
                 if (isGenerating) {
                     FilledIconButton(
                         onClick = onStopGeneration,
@@ -500,6 +565,11 @@ fun TerminalScreen(
         ParamsBottomSheet(
             settings = settings,
             onDismiss = { showParamsSheet = false },
+            onAutoSpeakChanged = onAutoSpeakChanged,
+            onOpenVoiceSettings = {
+                showParamsSheet = false
+                onOpenVoiceSettings()
+            },
             onSave = { temp, topP, topK, maxTok, ctx, threads, sys ->
                 onSaveParams(temp, topP, topK, maxTok, ctx, threads, sys)
                 showParamsSheet = false
@@ -524,7 +594,9 @@ fun TerminalScreen(
 @Composable
 private fun TerminalEntryRow(
     entry: TerminalEntryEntity,
-    onCopy: () -> Unit
+    isSpeaking: Boolean,
+    onCopy: () -> Unit,
+    onToggleSpeak: () -> Unit
 ) {
     when (entry.role) {
         "user" -> {
@@ -620,6 +692,21 @@ private fun TerminalEntryRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        IconButton(
+                            onClick = onToggleSpeak,
+                            modifier = Modifier.testTag("terminal_speak_entry_${entry.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (isSpeaking) Icons.Default.Stop
+                                else Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = stringResource(
+                                    if (isSpeaking) R.string.terminal_read_stop else R.string.terminal_read_aloud
+                                ),
+                                tint = if (isSpeaking) MaterialTheme.colorScheme.secondary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                         IconButton(onClick = onCopy) {
                             Icon(
                                 imageVector = Icons.Default.ContentCopy,
@@ -671,6 +758,8 @@ private fun StreamingAssistantRow(text: String, modelName: String) {
 private fun ParamsBottomSheet(
     settings: ServerSettings,
     onDismiss: () -> Unit,
+    onAutoSpeakChanged: (Boolean) -> Unit,
+    onOpenVoiceSettings: () -> Unit,
     onSave: (Float, Float, Int, Int, Int, Int, String) -> Unit
 ) {
     var temperature by remember { mutableFloatStateOf(settings.temperature) }
@@ -689,6 +778,7 @@ private fun ParamsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -707,6 +797,53 @@ private fun ParamsBottomSheet(
             LabeledSlider("Max Tokens", "$maxTokens", maxTokens.toFloat(), 64f..2048f) { maxTokens = (it / 32f).roundToInt() * 32 }
             LabeledSlider("Context Size", "$contextSize", contextSize.toFloat(), 512f..4096f) { contextSize = (it / 512f).roundToInt() * 512 }
             LabeledSlider("CPU Threads", "$threads", threads.toFloat(), 1f..8f) { threads = it.roundToInt() }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RecordVoiceOver,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.terminal_auto_speak),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = settings.voiceSpeakTerminalReplies,
+                        onCheckedChange = onAutoSpeakChanged,
+                        modifier = Modifier.testTag("params_auto_speak_switch")
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onOpenVoiceSettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("params_open_voice_settings_button"),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.GraphicEq,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.voice_settings_open))
+            }
             Button(
                 onClick = { onSave(temperature, topP, topK, maxTokens, contextSize, threads, systemPrompt) },
                 modifier = Modifier

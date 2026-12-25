@@ -13,7 +13,15 @@ data class ServerSettings(
     val maxTokens: Int = 512,
     val contextSize: Int = 2048,
     val threads: Int = 4,
-    val systemPrompt: String = "Du bist ein präziser, hilfreicher lokaler KI-Assistent auf einem Android-Gerät. Antworte klar und kompakt."
+    val systemPrompt: String = "Du bist ein präziser, hilfreicher lokaler KI-Assistent auf einem Android-Gerät. Antworte klar und kompakt.",
+    val voiceLanguageTag: String = "de-DE",
+    val voiceEnginePackage: String = "",
+    val voiceTtsName: String = "",
+    val voiceSpeechRate: Float = 1.0f,
+    val voiceSpeechPitch: Float = 1.0f,
+    val voicePreferOfflineStt: Boolean = true,
+    val voiceAutoListen: Boolean = true,
+    val voiceSpeakTerminalReplies: Boolean = false
 ) {
     val bindAddress: String
         get() = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"

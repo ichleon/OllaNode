@@ -15,9 +15,14 @@ import com.example.data.model.DownloadProgress
 import com.example.data.model.ServerRuntimeState
 import com.example.data.model.ServerSettings
 import com.example.data.model.ServerStatus
+import com.example.engine.AndroidVoiceEngine
 import com.example.engine.ParsedSlashCommand
 import com.example.engine.SlashCommandParser
+import com.example.engine.VoiceCaptureMode
+import com.example.engine.VoicePhase
+import com.example.engine.VoiceUiState
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -35,6 +40,7 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     private val settingsStore = container.settingsStore
     private val engine = container.inferenceEngine
     private val downloader = container.downloadManager
+    val voiceEngine = AndroidVoiceEngine(app)
 
     val runtimeState: StateFlow<ServerRuntimeState> = container.runtimeState
     val settings: StateFlow<ServerSettings> = settingsStore.settings
@@ -43,6 +49,7 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     val activeLoadPlan: StateFlow<com.example.engine.ModelLoadPlan?> = engine.activeLoadPlan
     val lastCrashNotice: StateFlow<String?> = engine.lastCrashNotice
     val activeDownloads: StateFlow<Map<String, DownloadProgress>> = downloader.activeDownloads
+    val voiceState: StateFlow<VoiceUiState> = voiceEngine.state
 
     val models: StateFlow<List<LocalModelEntity>> = repository.models
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -62,6 +69,12 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     private val _loadingModelId = MutableStateFlow<Long?>(null)
     val loadingModelId: StateFlow<Long?> = _loadingModelId.asStateFlow()
 
+    private val _lastVoiceReply = MutableStateFlow("")
+    val lastVoiceReply: StateFlow<String> = _lastVoiceReply.asStateFlow()
+
+    private val _dictationTextEvents = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val dictationTextEvents: SharedFlow<String> = _dictationTextEvents.asSharedFlow()
+
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -69,6 +82,12 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     val exportEvents: SharedFlow<Pair<String, String>> = _exportEvents.asSharedFlow()
 
     private var activeGenJob: Job? = null
+    private var autoListenJob: Job? = null
+    private var autoListenSuppressed = false
+
+    init {
+        voiceEngine.refreshAvailability(settingsStore.current)
+    }
 
     fun refreshSystemStatus() {
         container.refreshRuntimeSnapshot()
@@ -147,17 +166,18 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
 
     // --- Terminal ---
 
-    fun sendTerminalInput(rawInput: String) {
+    fun sendTerminalInput(rawInput: String, fromVoiceConversation: Boolean = false) {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return
 
-        if (SlashCommandParser.isSlashCommand(trimmed)) {
+        if (!fromVoiceConversation && SlashCommandParser.isSlashCommand(trimmed)) {
             handleSlashCommand(trimmed)
             return
         }
 
         if (isGenerating.value) return
 
+        autoListenJob?.cancel()
         activeGenJob?.cancel()
         activeGenJob = viewModelScope.launch {
             val activeModel = loadedModel.value
@@ -165,16 +185,21 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
                 TerminalEntryEntity(role = "user", content = trimmed, modelName = activeModel?.name.orEmpty())
             )
             if (activeModel == null) {
+                val msg = "Kein GGUF-Modell im RAM geladen. Wechsle zu „Modelle“, lade ein Modell herunter/importiere es und tippe auf „Laden“ — oder nutze /use <name>."
                 repository.addTerminalEntry(
-                    TerminalEntryEntity(
-                        role = "system",
-                        content = "Kein GGUF-Modell im RAM geladen. Wechsle zu „Modelle“, lade ein Modell herunter/importiere es und tippe auf „Laden“ — oder nutze /use <name>.",
-                        isError = true
-                    )
+                    TerminalEntryEntity(role = "system", content = msg, isError = true)
                 )
+                if (fromVoiceConversation) {
+                    voiceEngine.setThinking(false)
+                    _lastVoiceReply.value = "Bitte lade zuerst ein GGUF-Modell."
+                }
                 return@launch
             }
 
+            if (fromVoiceConversation) {
+                autoListenSuppressed = false
+                voiceEngine.setThinking(true, "Generiere lokale Antwort…")
+            }
             _streamingText.value = ""
             val params = settingsStore.toGenerationParams()
             val accumulated = StringBuilder()
@@ -204,7 +229,7 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
                 RequestLogEntity(
                     timestamp = System.currentTimeMillis(),
                     method = "POST",
-                    path = "/terminal/local",
+                    path = if (fromVoiceConversation) "/voice/local" else "/terminal/local",
                     clientIp = "127.0.0.1",
                     statusCode = if (errMsg == null) 200 else 500,
                     latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
@@ -216,11 +241,12 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
             )
 
             val output = accumulated.toString()
+            val finalContent = if (output.isNotBlank()) output else (errMsg ?: "(Keine Ausgabe)")
             _streamingText.value = ""
-            repository.addTerminalEntry(
+            val savedId = repository.addTerminalEntry(
                 TerminalEntryEntity(
                     role = "assistant",
-                    content = if (output.isNotBlank()) output else (errMsg ?: "(Keine Ausgabe)"),
+                    content = finalContent,
                     modelName = activeModel.name,
                     tokensGenerated = finalTokens,
                     durationMs = finalDuration,
@@ -228,11 +254,227 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
                     isError = errMsg != null && output.isBlank()
                 )
             )
+
+            if (fromVoiceConversation) {
+                _lastVoiceReply.value = finalContent
+                voiceEngine.setThinking(false)
+                val currentSettings = settingsStore.current
+                val shouldSpeak = output.isNotBlank() && !autoListenSuppressed
+                if (shouldSpeak && voiceState.value.isOverlayOpen) {
+                    voiceEngine.speak(
+                        rawText = output,
+                        settings = currentSettings,
+                        entryId = savedId
+                    ) { interruptedOrError ->
+                        if (!interruptedOrError &&
+                            !autoListenSuppressed &&
+                            settingsStore.current.voiceAutoListen &&
+                            voiceState.value.isOverlayOpen
+                        ) {
+                            scheduleAutoListen()
+                        }
+                    }
+                }
+            } else if (settingsStore.current.voiceSpeakTerminalReplies && output.isNotBlank()) {
+                voiceEngine.speak(
+                    rawText = output,
+                    settings = settingsStore.current,
+                    entryId = savedId
+                )
+            }
         }
     }
 
     fun stopGeneration() {
+        autoListenSuppressed = true
+        autoListenJob?.cancel()
         engine.stopGeneration()
+        voiceEngine.setThinking(false)
+    }
+
+    // --- Voice & Speech ---
+
+    fun openVoiceOverlay(hasMicPermission: Boolean) {
+        autoListenSuppressed = false
+        voiceEngine.refreshAvailability(settingsStore.current)
+        voiceEngine.setOverlayOpen(true)
+        voiceEngine.setMicPermissionNeeded(!hasMicPermission)
+        if (hasMicPermission && loadedModel.value != null && !isGenerating.value) {
+            startVoiceConversationListening()
+        }
+    }
+
+    fun closeVoiceOverlay() {
+        autoListenSuppressed = true
+        autoListenJob?.cancel()
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        voiceEngine.setOverlayOpen(false)
+    }
+
+    fun onMicPermissionChanged(granted: Boolean, startMode: VoiceCaptureMode) {
+        voiceEngine.setMicPermissionNeeded(!granted)
+        if (!granted) {
+            emitToast("Mikrofon-Berechtigung wurde verweigert")
+            return
+        }
+        when (startMode) {
+            VoiceCaptureMode.DICTATION -> startDictation()
+            VoiceCaptureMode.CONVERSATION -> startVoiceConversationListening()
+            VoiceCaptureMode.NONE -> Unit
+        }
+    }
+
+    fun startDictation() {
+        autoListenSuppressed = true
+        autoListenJob?.cancel()
+        voiceEngine.stopSpeaking()
+        voiceEngine.startListening(
+            settings = settingsStore.current,
+            mode = VoiceCaptureMode.DICTATION,
+            onPartial = { text -> _dictationTextEvents.tryEmit(text) },
+            onFinal = { text -> _dictationTextEvents.tryEmit(text) },
+            onError = { msg, _ -> emitToast(msg) }
+        )
+    }
+
+    fun stopDictation() {
+        voiceEngine.stopListening()
+    }
+
+    fun startVoiceConversationListening() {
+        autoListenSuppressed = false
+        autoListenJob?.cancel()
+        if (loadedModel.value == null) {
+            emitToast("Bitte lade zuerst ein GGUF-Modell")
+            return
+        }
+        if (isGenerating.value) {
+            stopGeneration()
+        }
+        voiceEngine.startListening(
+            settings = settingsStore.current,
+            mode = VoiceCaptureMode.CONVERSATION,
+            onPartial = { /* live partial shown directly via voiceState.partialTranscript */ },
+            onFinal = { utterance ->
+                sendTerminalInput(utterance, fromVoiceConversation = true)
+            },
+            onError = { _, _ -> /* shown directly in VoiceOverlay */ }
+        )
+    }
+
+    fun onVoiceOrbClicked(hasMicPermission: Boolean) {
+        if (!hasMicPermission) {
+            voiceEngine.setMicPermissionNeeded(true)
+            return
+        }
+        when (voiceState.value.phase) {
+            VoicePhase.LISTENING -> {
+                autoListenSuppressed = true
+                autoListenJob?.cancel()
+                voiceEngine.stopListening()
+            }
+            VoicePhase.THINKING -> {
+                stopGeneration()
+            }
+            VoicePhase.SPEAKING -> {
+                // Barge-in: interrupt TTS immediately and start listening again
+                autoListenJob?.cancel()
+                voiceEngine.stopSpeaking()
+                startVoiceConversationListening()
+            }
+            VoicePhase.IDLE, VoicePhase.ERROR -> {
+                startVoiceConversationListening()
+            }
+        }
+    }
+
+    fun stopAllVoiceActivity() {
+        autoListenSuppressed = true
+        autoListenJob?.cancel()
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        if (isGenerating.value) {
+            engine.stopGeneration()
+            voiceEngine.setThinking(false)
+        }
+    }
+
+    fun toggleSpeakEntry(entry: TerminalEntryEntity) {
+        if (voiceState.value.speakingEntryId == entry.id && voiceState.value.phase == VoicePhase.SPEAKING) {
+            voiceEngine.stopSpeaking()
+        } else {
+            voiceEngine.speak(
+                rawText = entry.content,
+                settings = settingsStore.current,
+                entryId = entry.id
+            )
+        }
+    }
+
+    fun setVoiceSpeakTerminalReplies(enabled: Boolean) {
+        settingsStore.update { it.copy(voiceSpeakTerminalReplies = enabled) }
+    }
+
+    fun updateVoiceSettings(updated: ServerSettings) {
+        val prev = settingsStore.current
+        settingsStore.update {
+            it.copy(
+                voiceLanguageTag = updated.voiceLanguageTag,
+                voiceEnginePackage = updated.voiceEnginePackage,
+                voiceTtsName = updated.voiceTtsName,
+                voiceSpeechRate = updated.voiceSpeechRate.coerceIn(0.6f, 1.6f),
+                voiceSpeechPitch = updated.voiceSpeechPitch.coerceIn(0.7f, 1.4f),
+                voicePreferOfflineStt = updated.voicePreferOfflineStt,
+                voiceAutoListen = updated.voiceAutoListen,
+                voiceSpeakTerminalReplies = updated.voiceSpeakTerminalReplies
+            )
+        }
+        val engineChanged = prev.voiceEnginePackage != updated.voiceEnginePackage
+        voiceEngine.ensureTtsInitialized(settingsStore.current, forceReload = engineChanged)
+        emitToast("Spracheinstellungen gespeichert")
+    }
+
+    fun previewVoiceEngineOrLanguage(enginePackage: String, languageTag: String) {
+        val preview = settingsStore.current.copy(
+            voiceEnginePackage = enginePackage,
+            voiceLanguageTag = languageTag
+        )
+        val force = voiceState.value.activeEnginePackage != enginePackage
+        voiceEngine.ensureTtsInitialized(preview, forceReload = force)
+    }
+
+    fun testVoice(draftSettings: ServerSettings) {
+        val sample = when (draftSettings.voiceLanguageTag.lowercase().take(2)) {
+            "en" -> "Hello! Local voice output on OllaNode is working properly."
+            "fr" -> "Bonjour ! La synthèse vocale locale d'OllaNode fonctionne."
+            "es" -> "¡Hola! La salida de voz local en OllaNode funciona correctamente."
+            else -> "Hallo! Die lokale Sprachausgabe in OllaNode funktioniert einwandfrei."
+        }
+        voiceEngine.speak(rawText = sample, settings = draftSettings)
+    }
+
+    fun openInstallTtsDataIntent(): Intent = voiceEngine.buildInstallTtsDataIntent()
+
+    private fun scheduleAutoListen() {
+        autoListenJob?.cancel()
+        autoListenJob = viewModelScope.launch {
+            delay(350L)
+            if (!autoListenSuppressed &&
+                settingsStore.current.voiceAutoListen &&
+                voiceState.value.isOverlayOpen &&
+                !isGenerating.value &&
+                voiceState.value.phase == VoicePhase.IDLE
+            ) {
+                startVoiceConversationListening()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        autoListenJob?.cancel()
+        voiceEngine.shutdown()
+        super.onCleared()
     }
 
     private fun handleSlashCommand(raw: String) {

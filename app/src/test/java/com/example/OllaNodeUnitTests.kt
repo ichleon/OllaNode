@@ -150,4 +150,37 @@ class OllaNodeUnitTests {
         assertEquals(1024, plan.effectiveContextLength)
         assertEquals(256, plan.batchSize)
     }
+
+    @Test
+    fun voiceCleanerStripsMarkdownAndCodeBlocks() {
+        val raw = """
+            # Überschrift
+            Hallo **Welt**! Prüfe `code()` und [Doku](https://example.com/docs) oder https://foo.bar/test.
+            ```kotlin
+            val x = 42
+            ```
+            - Punkt eins
+            * Punkt zwei
+        """.trimIndent()
+        val cleaned = com.example.engine.VoiceTextCleaner.sanitizeForSpeech(raw)
+        assertTrue(!cleaned.contains("**"))
+        assertTrue(!cleaned.contains("```"))
+        assertTrue(!cleaned.contains("https://"))
+        assertTrue(cleaned.contains("Überschrift"))
+        assertTrue(cleaned.contains("Hallo Welt!"))
+        assertTrue(cleaned.contains("Doku"))
+        assertTrue(cleaned.contains("Codeblock übersprungen."))
+        assertTrue(cleaned.contains("Punkt eins"))
+    }
+
+    @Test
+    fun voiceErrorMappingFlagsOfflinePackHints() {
+        val (_, langMissingHint) = com.example.engine.AndroidVoiceEngine.mapRecognitionError(13)
+        assertTrue(langMissingHint)
+        val (permMsg, permHint) = com.example.engine.AndroidVoiceEngine.mapRecognitionError(
+            android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+        )
+        assertTrue(permMsg.contains("Berechtigung"))
+        assertEquals(false, permHint)
+    }
 }
