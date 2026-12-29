@@ -602,6 +602,44 @@ private fun EndpointsQrCard(
             }
         }
 
+        val extraUrls = runtime.allLocalIpv4s
+            .mapNotNull { entry ->
+                val parts = entry.split(": ", limit = 2)
+                if (parts.size == 2 && parts[1] != runtime.localIp && parts[1] != "127.0.0.1") {
+                    parts[0] to "http://${parts[1]}:${runtime.port}"
+                } else {
+                    null
+                }
+            }
+        if (runtime.bindAllInterfaces && extraUrls.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                extraUrls.forEach { (iface, url) ->
+                    EndpointCopyRow(
+                        label = "Netzwerk ($iface)",
+                        value = url,
+                        onCopy = { onCopy("Netzwerk-URL ($iface)", url) }
+                    )
+                }
+            }
+        }
+
+        if (!runtime.bindAllInterfaces) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Hinweis: „Im WLAN freigeben (0.0.0.0)“ ist aus — aktiviere es unten in der Server-Konfiguration und tippe auf „Speichern“, um deine Netzwerk-IP zu binden.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary
+            )
+        } else if (runtime.localIp == "127.0.0.1") {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Hinweis: Aktuell wurde keine WLAN-/Hotspot-IPv4 erkannt. Verbinde dich mit einem WLAN oder aktiviere den Hotspot und tippe auf „Verbindung testen“.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary
+            )
+        }
+
         Spacer(Modifier.height(12.dp))
 
         Surface(

@@ -131,7 +131,13 @@ class OllamaForegroundService : Service() {
         }
 
         serviceScope.launch(Dispatchers.IO) {
-            val startResult = container.httpServer.start(settings.bindAllInterfaces, settings.port)
+            container.networkInfo.refresh()
+            val detectedLanIp = container.networkInfo.snapshot.value.localIp
+            val startResult = container.httpServer.start(
+                bindAllInterfaces = settings.bindAllInterfaces,
+                port = settings.port,
+                preferredLanIp = detectedLanIp
+            )
             if (startResult.isSuccess) {
                 val endpoint = startResult.getOrNull()
                 container.refreshRuntimeSnapshot()
@@ -221,6 +227,7 @@ class OllamaForegroundService : Service() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             var tick = 0
+            var lastCheckedIp = container.networkInfo.snapshot.value.localIp
             while (isActive && container.httpServer.isRunning) {
                 val uptime = ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L)
                 val (usedMb, totalMb) = container.networkInfo.readMemoryMb()
@@ -234,6 +241,27 @@ class OllamaForegroundService : Service() {
                     )
                 }
                 if (tick % 3 == 0) {
+                    container.networkInfo.refresh()
+                    val currentSnap = container.networkInfo.snapshot.value
+                    val s = container.settingsStore.current
+                    if (currentSnap.localIp != lastCheckedIp && s.bindAllInterfaces && currentSnap.localIp != "127.0.0.1") {
+                        lastCheckedIp = currentSnap.localIp
+                        val lanRes = container.httpServer.selfCheckHost(currentSnap.localIp, s.port)
+                        val lanText = if (lanRes.isSuccess) {
+                            "OK (${lanRes.getOrNull()} ms)"
+                        } else {
+                            "Blockiert: ${lanRes.exceptionOrNull()?.message ?: "Timeout"}"
+                        }
+                        container.updateRuntimeState {
+                            it.copy(
+                                localIp = currentSnap.localIp,
+                                allLocalIpv4s = currentSnap.allLocalIpv4s,
+                                isWifiConnected = currentSnap.isWifiConnected,
+                                isVpnActive = currentSnap.isVpnActive,
+                                lanSelfCheckResult = lanText
+                            )
+                        }
+                    }
                     updateNotification()
                 }
                 tick++

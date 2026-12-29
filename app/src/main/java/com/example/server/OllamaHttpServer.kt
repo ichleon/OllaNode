@@ -45,8 +45,8 @@ class OllamaHttpServer(
     private val onClientAccepted: (String) -> Unit = {}
 ) {
     private var serverScope: CoroutineScope? = null
-    private var acceptJob: Job? = null
-    private var serverSocket: ServerSocket? = null
+    private val acceptJobs = mutableListOf<Job>()
+    private val serverSockets = mutableListOf<ServerSocket>()
 
     val activeRequests = AtomicInteger(0)
     val totalRequests = AtomicLong(0)
@@ -67,54 +67,143 @@ class OllamaHttpServer(
     var lastClientInfo: String? = null
         private set
 
-    fun start(bindAllInterfaces: Boolean, port: Int): Result<String> {
+    fun start(
+        bindAllInterfaces: Boolean,
+        port: Int,
+        preferredLanIp: String? = null
+    ): Result<String> {
         stop()
         return runCatching {
-            val socket = ServerSocket()
-            socket.reuseAddress = true
-            val bindTarget = if (bindAllInterfaces) {
-                // Explicit IPv4 wildcard (0.0.0.0) avoids bindv6only=1 edge cases and requires no DNS lookup
-                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), port)
+            val cleanLanIp = preferredLanIp?.takeIf { it.isNotBlank() && it != "127.0.0.1" }
+            val socketsToAccept = mutableListOf<ServerSocket>()
+            val endpointLabel: String
+
+            if (!bindAllInterfaces) {
+                val loopSocket = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port), 128)
+                }
+                socketsToAccept.add(loopSocket)
+                endpointLabel = "127.0.0.1:${loopSocket.localPort}"
             } else {
-                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port)
-            }
-            socket.bind(bindTarget, 128)
-            serverSocket = socket
-            isRunning = true
+                // Step 1: Try dual-stack wildcard (:: with IPV6_V6ONLY=0 on Android accepts both IPv4 & IPv6)
+                val wildcardSocket = try {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(port), 128)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Dual-stack wildcard bind failed (${e.message}), trying explicit 0.0.0.0")
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), port), 128)
+                    }
+                }
 
-            val resolvedHost = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
-            val actualPort = socket.localPort
-            boundPort = actualPort
-            val endpoint = "$resolvedHost:$actualPort"
-            boundEndpoint = endpoint
-            Log.i(TAG, "Listening on $endpoint (actual=${socket.localSocketAddress})")
+                val testPort = wildcardSocket.localPort
+                val acceptsLanDirectly = if (cleanLanIp != null) {
+                    canProbeSocket(wildcardSocket, cleanLanIp, testPort)
+                } else {
+                    true
+                }
 
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            serverScope = scope
-            acceptJob = scope.launch {
-                while (isActive && !socket.isClosed) {
-                    try {
-                        val client = socket.accept()
-                        client.tcpNoDelay = true
-                        val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
-                        if (!remoteIp.startsWith("127.") && remoteIp != "::1" && remoteIp != "0:0:0:0:0:0:0:1") {
-                            val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                            val info = "$remoteIp · $timeFmt"
-                            lastClientInfo = info
-                            onClientAccepted(info)
+                if (acceptsLanDirectly || cleanLanIp == null) {
+                    socketsToAccept.add(wildcardSocket)
+                    val addrText = wildcardSocket.inetAddress?.hostAddress
+                        ?.takeIf { it != "::" && it != "0:0:0:0:0:0:0:0" }
+                        ?: "0.0.0.0"
+                    endpointLabel = if (cleanLanIp != null) {
+                        "$addrText:$testPort (LAN: $cleanLanIp:$testPort)"
+                    } else {
+                        "$addrText:$testPort"
+                    }
+                } else {
+                    // Fallback: bind directly to the real LAN IPv4 address AND 127.0.0.1
+                    Log.w(TAG, "Wildcard bind did not answer on $cleanLanIp:$testPort; trying explicit IPv4 binds")
+                    runCatching { wildcardSocket.close() }
+                    val explicitLan = runCatching {
+                        ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(InetAddress.getByName(cleanLanIp), port), 128)
                         }
-                        launch { handleClient(client) }
-                    } catch (e: Exception) {
-                        if (!socket.isClosed) {
-                            Log.w(TAG, "Accept error: ${e.message}")
+                    }.getOrNull()
+                    if (explicitLan != null) {
+                        socketsToAccept.add(explicitLan)
+                        val loopSock = runCatching {
+                            ServerSocket().apply {
+                                reuseAddress = true
+                                bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), explicitLan.localPort), 128)
+                            }
+                        }.getOrNull()
+                        if (loopSock != null) socketsToAccept.add(loopSock)
+                        endpointLabel = "$cleanLanIp:${explicitLan.localPort} + 127.0.0.1:${explicitLan.localPort}"
+                    } else {
+                        val fallbackWildcard = ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), port), 128)
                         }
+                        socketsToAccept.add(fallbackWildcard)
+                        endpointLabel = "0.0.0.0:${fallbackWildcard.localPort}"
                     }
                 }
             }
-            endpoint
+
+            synchronized(serverSockets) {
+                serverSockets.clear()
+                serverSockets.addAll(socketsToAccept)
+            }
+            val actualPort = socketsToAccept.first().localPort
+            isRunning = true
+            boundPort = actualPort
+            boundEndpoint = endpointLabel
+            Log.i(TAG, "Listening on $endpointLabel (sockets=${socketsToAccept.size})")
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            serverScope = scope
+            synchronized(acceptJobs) {
+                acceptJobs.clear()
+                for (socket in socketsToAccept) {
+                    val job = scope.launch {
+                        while (isActive && !socket.isClosed) {
+                            try {
+                                val client = socket.accept()
+                                client.tcpNoDelay = true
+                                val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
+                                if (!remoteIp.startsWith("127.") && remoteIp != "::1" && remoteIp != "0:0:0:0:0:0:0:1") {
+                                    val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                                    val info = "$remoteIp · $timeFmt"
+                                    lastClientInfo = info
+                                    onClientAccepted(info)
+                                }
+                                launch { handleClient(client) }
+                            } catch (e: Exception) {
+                                if (!socket.isClosed) {
+                                    Log.w(TAG, "Accept error: ${e.message}")
+                                }
+                            }
+                        }
+                    }
+                    acceptJobs.add(job)
+                }
+            }
+            endpointLabel
         }.onFailure {
             stop()
         }
+    }
+
+    /**
+     * Quick TCP connect probe while socket is already listening in the kernel backlog queue
+     * (doesn't require accept loop to have started yet).
+     */
+    private fun canProbeSocket(socket: ServerSocket, host: String, port: Int): Boolean {
+        if (socket.isClosed) return false
+        return runCatching {
+            Socket().use { probe ->
+                probe.connect(InetSocketAddress(host, port), 500)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     fun selfCheckLocal(port: Int): Boolean = selfCheckHost("127.0.0.1", port).isSuccess
@@ -139,10 +228,14 @@ class OllamaHttpServer(
         isRunning = false
         boundEndpoint = null
         boundPort = -1
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        acceptJob?.cancel()
-        acceptJob = null
+        synchronized(serverSockets) {
+            serverSockets.forEach { runCatching { it.close() } }
+            serverSockets.clear()
+        }
+        synchronized(acceptJobs) {
+            acceptJobs.forEach { it.cancel() }
+            acceptJobs.clear()
+        }
         serverScope?.cancel()
         serverScope = null
         activeRequests.set(0)
@@ -164,13 +257,14 @@ class OllamaHttpServer(
             var preview = ""
 
             val activeNow = activeRequests.incrementAndGet()
-            val totalNow = totalRequests.incrementAndGet()
-            onStatsChanged(activeNow, totalNow)
+            onStatsChanged(activeNow, totalRequests.get())
 
             try {
                 val input = BufferedInputStream(client.getInputStream())
                 val output = BufferedOutputStream(client.getOutputStream())
                 val req = readHttpRequest(input) ?: return
+                val totalNow = totalRequests.incrementAndGet()
+                onStatsChanged(activeNow, totalNow)
                 client.soTimeout = 120_000
                 method = req.method
                 rawPath = req.path

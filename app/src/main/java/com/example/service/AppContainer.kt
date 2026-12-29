@@ -138,21 +138,27 @@ class AppContainer(context: Context) {
             }
             val lanText = when {
                 !s.bindAllInterfaces -> "Deaktiviert (nur 127.0.0.1)"
-                snap.localIp == "127.0.0.1" -> "Keine WLAN-IP gefunden"
+                snap.localIp == "127.0.0.1" -> "Keine WLAN-/Hotspot-IP gefunden"
                 lanRes == null -> "Übersprungen"
                 lanRes.isSuccess -> "OK (${lanRes.getOrNull()} ms)"
                 else -> "Blockiert: ${lanRes.exceptionOrNull()?.message ?: "Timeout"}"
             }
             _runtimeState.update {
                 it.copy(
+                    localIp = snap.localIp,
+                    allLocalIpv4s = snap.allLocalIpv4s,
+                    isWifiConnected = snap.isWifiConnected,
+                    isVpnActive = snap.isVpnActive,
+                    boundEndpoint = httpServer.boundEndpoint ?: it.boundEndpoint,
                     localSelfCheckOk = loopRes.isSuccess,
                     lanSelfCheckResult = lanText
                 )
             }
-            val summary = if (loopRes.isSuccess && (lanRes == null || lanRes.isSuccess)) {
-                "Selbsttest OK: ${snap.localIp}:${s.port} antwortet"
-            } else {
-                "Selbsttest: Loopback=${if (loopRes.isSuccess) "OK" else "FEHLER"}, LAN=$lanText"
+            val summary = when {
+                !s.bindAllInterfaces -> "Nur lokal (127.0.0.1) aktiv — WLAN-Freigabe einschalten!"
+                loopRes.isSuccess && lanRes?.isSuccess == true ->
+                    "Selbsttest OK: ${snap.localIp}:${s.port} antwortet"
+                else -> "Selbsttest: Loopback=${if (loopRes.isSuccess) "OK" else "FEHLER"}, LAN=$lanText"
             }
             onDone(summary)
         }

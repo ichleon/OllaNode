@@ -183,4 +183,24 @@ class OllaNodeUnitTests {
         assertTrue(permMsg.contains("Berechtigung"))
         assertEquals(false, permHint)
     }
+
+    @Test
+    fun networkIpv4ClassificationAndFilteringWorks() {
+        assertTrue(com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("192.168.178.42"))
+        assertTrue(com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("10.0.0.15"))
+        assertTrue(com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("172.16.5.2"))
+        assertTrue(com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("100.80.12.34"))
+        assertEquals(false, com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("127.0.0.1"))
+        assertEquals(false, com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("169.254.1.2"))
+        assertEquals(false, com.example.engine.NetworkInfoProvider.isPrivateOrCgnatIpv4String("8.8.8.8"))
+
+        assertTrue(
+            com.example.engine.NetworkInfoProvider.classifyInterfacePriority("wlan0") <
+                com.example.engine.NetworkInfoProvider.classifyInterfacePriority("ap0")
+        )
+        assertTrue(
+            com.example.engine.NetworkInfoProvider.classifyInterfacePriority("ap0") <
+                com.example.engine.NetworkInfoProvider.classifyInterfacePriority("tun0")
+        )
+    }
 }
