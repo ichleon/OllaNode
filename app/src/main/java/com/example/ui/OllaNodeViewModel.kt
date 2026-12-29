@@ -90,7 +90,7 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshSystemStatus() {
-        container.refreshRuntimeSnapshot()
+        container.refreshRuntimeSnapshotAsync()
     }
 
     fun runDiagnostics() {
@@ -114,15 +114,33 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun applyServerConfig(port: Int, bindAll: Boolean, cors: Boolean) {
+    fun enableLanBindingNow() {
+        settingsStore.update { it.copy(bindAllInterfaces = true) }
+        container.requestRestartServer(app)
+        emitToast("WLAN-Freigabe aktiviert — Server neu gestartet")
+    }
+
+    fun applyServerConfig(port: Int, bindAll: Boolean, cors: Boolean, manualBindIp: String = "") {
         if (port !in 1024..65535) {
             emitToast("Port muss zwischen 1024 und 65535 liegen")
             return
         }
+        val cleanIp = manualBindIp.trim()
+        if (cleanIp.isNotEmpty() && !com.example.engine.NetworkInfoProvider.isValidIpv4Format(cleanIp)) {
+            emitToast("Ungültige IPv4-Adresse (z. B. 192.168.178.42)")
+            return
+        }
         val prev = settingsStore.current
-        val needsRestart = prev.port != port || prev.bindAllInterfaces != bindAll
+        val needsRestart = prev.port != port ||
+            prev.bindAllInterfaces != bindAll ||
+            prev.manualBindIp != cleanIp
         settingsStore.update {
-            it.copy(port = port, bindAllInterfaces = bindAll, corsAllowed = cors)
+            it.copy(
+                port = port,
+                bindAllInterfaces = bindAll,
+                manualBindIp = cleanIp,
+                corsAllowed = cors
+            )
         }
         if (needsRestart) {
             container.requestRestartServer(app)

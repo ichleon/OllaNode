@@ -83,7 +83,8 @@ fun ServerScreen(
     runtime: ServerRuntimeState,
     settings: ServerSettings,
     onToggleServer: () -> Unit,
-    onApplyConfig: (port: Int, bindAll: Boolean, cors: Boolean) -> Unit,
+    onApplyConfig: (port: Int, bindAll: Boolean, cors: Boolean, manualBindIp: String) -> Unit,
+    onEnableLanBinding: () -> Unit = {},
     onKeepAwakeChanged: (Boolean) -> Unit,
     onAutoStartChanged: (Boolean) -> Unit,
     onRequestLocalNetworkPermission: () -> Unit,
@@ -143,6 +144,7 @@ fun ServerScreen(
                         EndpointsQrCard(
                             runtime = runtime,
                             onCopy = ::copyToClipboard,
+                            onEnableLanBinding = onEnableLanBinding,
                             onOpenBrowser = { openUrlInBrowser(context, runtime.baseUrl) }
                         )
                     }
@@ -174,6 +176,7 @@ fun ServerScreen(
                     EndpointsQrCard(
                         runtime = runtime,
                         onCopy = ::copyToClipboard,
+                        onEnableLanBinding = onEnableLanBinding,
                         onOpenBrowser = { openUrlInBrowser(context, runtime.baseUrl) }
                     )
                 }
@@ -411,7 +414,7 @@ private fun ServerHeroCard(
                                 color = if (loopOk) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
                             )
                             Text(
-                                text = "LAN-Test (${runtime.localIp}): $lanText",
+                                text = "LAN-Test (${runtime.effectiveHost}): $lanText",
                                 style = MonoStyles.LogLine,
                                 color = if (lanOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
                             )
@@ -426,6 +429,15 @@ private fun ServerHeroCard(
                                     style = MonoStyles.LogLine,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (runtime.networkDebugInfo.isNotBlank()) {
+                                Text(
+                                    text = "Scan: ${runtime.networkDebugInfo}",
+                                    style = MonoStyles.LogLine,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 3,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
@@ -542,6 +554,7 @@ private fun ServerHeroCard(
 private fun EndpointsQrCard(
     runtime: ServerRuntimeState,
     onCopy: (String, String) -> Unit,
+    onEnableLanBinding: () -> Unit,
     onOpenBrowser: () -> Unit
 ) {
     val qrBitmap = remember(runtime.baseUrl) {
@@ -627,15 +640,31 @@ private fun EndpointsQrCard(
         if (!runtime.bindAllInterfaces) {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Hinweis: „Im WLAN freigeben (0.0.0.0)“ ist aus — aktiviere es unten in der Server-Konfiguration und tippe auf „Speichern“, um deine Netzwerk-IP zu binden.",
+                text = "Hinweis: „Im WLAN freigeben (0.0.0.0)“ ist aktuell deaktiviert — der Server bindet deshalb absichtlich nur an 127.0.0.1.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.tertiary
             )
-        } else if (runtime.localIp == "127.0.0.1") {
+            Spacer(Modifier.height(6.dp))
+            Button(
+                onClick = onEnableLanBinding,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("enable_lan_now_button")
+            ) {
+                Text("Jetzt im WLAN freigeben")
+            }
+        } else if (runtime.effectiveHost == "127.0.0.1") {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Hinweis: Aktuell wurde keine WLAN-/Hotspot-IPv4 erkannt. Verbinde dich mit einem WLAN oder aktiviere den Hotspot und tippe auf „Verbindung testen“.",
-                style = MaterialTheme.typography.bodySmall,
+                text = buildString {
+                    append("Keine WLAN-/Hotspot-IPv4 erkannt. Du kannst deine IP auch manuell unten eintragen.")
+                    if (runtime.networkDebugInfo.isNotBlank()) {
+                        append("\nDiagnose: ${runtime.networkDebugInfo}")
+                    }
+                },
+                style = MonoStyles.LogLine,
                 color = MaterialTheme.colorScheme.tertiary
             )
         }
@@ -844,13 +873,17 @@ private fun BackgroundPersistenceCard(
 @Composable
 private fun ServerConfigCard(
     settings: ServerSettings,
-    onApplyConfig: (port: Int, bindAll: Boolean, cors: Boolean) -> Unit
+    onApplyConfig: (port: Int, bindAll: Boolean, cors: Boolean, manualBindIp: String) -> Unit
 ) {
     var portText by remember(settings.port) { mutableStateOf(settings.port.toString()) }
     var bindAll by remember(settings.bindAllInterfaces) { mutableStateOf(settings.bindAllInterfaces) }
+    var manualIpText by remember(settings.manualBindIp) { mutableStateOf(settings.manualBindIp) }
     var cors by remember(settings.corsAllowed) { mutableStateOf(settings.corsAllowed) }
     val portInt = portText.toIntOrNull()
     val portValid = portInt != null && portInt in 1024..65535
+    val cleanManualIp = manualIpText.trim()
+    val manualIpValid = cleanManualIp.isEmpty() ||
+        com.example.engine.NetworkInfoProvider.isValidIpv4Format(cleanManualIp)
 
     TerminalCard {
         SectionHeader(
@@ -885,6 +918,27 @@ private fun ServerConfigCard(
             onCheckedChange = { bindAll = it },
             testTag = "switch_bind_lan"
         )
+        if (bindAll) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = manualIpText,
+                onValueChange = { if (it.length <= 15) manualIpText = it.filter { c -> c.isDigit() || c == '.' } },
+                label = { Text("Netzwerk-IPv4 (optional, leer = Auto)") },
+                placeholder = { Text("z. B. 192.168.178.42") },
+                isError = !manualIpValid,
+                supportingText = if (!manualIpValid) {
+                    { Text("Bitte gültige IPv4 eingeben (z. B. 192.168.1.25)") }
+                } else {
+                    { Text("Nur nötig, falls dein Gerät keine IP automatisch meldet.") }
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                textStyle = MonoStyles.LogLine,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("server_manual_ip_input")
+            )
+        }
         Spacer(Modifier.height(8.dp))
         SwitchSettingRow(
             title = stringResource(R.string.server_cors_label),
@@ -897,6 +951,7 @@ private fun ServerConfigCard(
 
         val hasUnsavedChanges = (portInt != settings.port) ||
             (bindAll != settings.bindAllInterfaces) ||
+            (cleanManualIp != settings.manualBindIp) ||
             (cors != settings.corsAllowed)
         if (hasUnsavedChanges) {
             Text(
@@ -907,8 +962,8 @@ private fun ServerConfigCard(
             Spacer(Modifier.height(8.dp))
         }
         Button(
-            onClick = { if (portInt != null) onApplyConfig(portInt, bindAll, cors) },
-            enabled = portValid,
+            onClick = { if (portInt != null && manualIpValid) onApplyConfig(portInt, bindAll, cors, cleanManualIp) },
+            enabled = portValid && manualIpValid,
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
                 .fillMaxWidth()

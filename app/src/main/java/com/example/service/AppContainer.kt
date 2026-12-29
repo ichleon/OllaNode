@@ -67,6 +67,7 @@ class AppContainer(context: Context) {
                     it.copy(
                         localIp = snap.localIp,
                         allLocalIpv4s = snap.allLocalIpv4s,
+                        networkDebugInfo = snap.debugSummary,
                         isWifiConnected = snap.isWifiConnected,
                         isVpnActive = snap.isVpnActive
                     )
@@ -93,20 +94,28 @@ class AppContainer(context: Context) {
                 _runtimeState.update {
                     it.copy(
                         port = s.port,
-                        bindAllInterfaces = s.bindAllInterfaces
+                        bindAllInterfaces = s.bindAllInterfaces,
+                        manualBindIp = s.manualBindIp
                     )
                 }
             }
         }
-        refreshRuntimeSnapshot()
+        refreshRuntimeSnapshotAsync()
     }
 
     fun updateRuntimeState(transform: (ServerRuntimeState) -> ServerRuntimeState) {
         _runtimeState.update(transform)
     }
 
+    fun refreshRuntimeSnapshotAsync() {
+        appScope.launch {
+            refreshRuntimeSnapshot()
+        }
+    }
+
     fun refreshRuntimeSnapshot() {
         networkInfo.refresh()
+        val snap = networkInfo.snapshot.value
         val (usedMb, totalMb) = networkInfo.readMemoryMb()
         val model = inferenceEngine.loadedModel.value
         val s = settingsStore.current
@@ -115,6 +124,12 @@ class AppContainer(context: Context) {
             it.copy(
                 port = s.port,
                 bindAllInterfaces = s.bindAllInterfaces,
+                manualBindIp = s.manualBindIp,
+                localIp = snap.localIp,
+                allLocalIpv4s = snap.allLocalIpv4s,
+                networkDebugInfo = snap.debugSummary,
+                isWifiConnected = snap.isWifiConnected,
+                isVpnActive = snap.isVpnActive,
                 loadedModelName = model?.name,
                 loadedModelSizeBytes = model?.sizeBytes ?: 0L,
                 ramUsedMb = usedMb,
@@ -130,15 +145,16 @@ class AppContainer(context: Context) {
             refreshRuntimeSnapshot()
             val s = settingsStore.current
             val snap = networkInfo.snapshot.value
+            val targetLanIp = s.manualBindIp.trim().ifBlank { snap.localIp }
             val loopRes = httpServer.selfCheckHost("127.0.0.1", s.port)
-            val lanRes = if (s.bindAllInterfaces && snap.localIp != "127.0.0.1") {
-                httpServer.selfCheckHost(snap.localIp, s.port)
+            val lanRes = if (s.bindAllInterfaces && targetLanIp != "127.0.0.1") {
+                httpServer.selfCheckHost(targetLanIp, s.port)
             } else {
                 null
             }
             val lanText = when {
                 !s.bindAllInterfaces -> "Deaktiviert (nur 127.0.0.1)"
-                snap.localIp == "127.0.0.1" -> "Keine WLAN-/Hotspot-IP gefunden"
+                targetLanIp == "127.0.0.1" -> "Keine WLAN-/Hotspot-IP gefunden"
                 lanRes == null -> "Übersprungen"
                 lanRes.isSuccess -> "OK (${lanRes.getOrNull()} ms)"
                 else -> "Blockiert: ${lanRes.exceptionOrNull()?.message ?: "Timeout"}"
@@ -146,7 +162,9 @@ class AppContainer(context: Context) {
             _runtimeState.update {
                 it.copy(
                     localIp = snap.localIp,
+                    manualBindIp = s.manualBindIp,
                     allLocalIpv4s = snap.allLocalIpv4s,
+                    networkDebugInfo = snap.debugSummary,
                     isWifiConnected = snap.isWifiConnected,
                     isVpnActive = snap.isVpnActive,
                     boundEndpoint = httpServer.boundEndpoint ?: it.boundEndpoint,
@@ -157,7 +175,7 @@ class AppContainer(context: Context) {
             val summary = when {
                 !s.bindAllInterfaces -> "Nur lokal (127.0.0.1) aktiv — WLAN-Freigabe einschalten!"
                 loopRes.isSuccess && lanRes?.isSuccess == true ->
-                    "Selbsttest OK: ${snap.localIp}:${s.port} antwortet"
+                    "Selbsttest OK: $targetLanIp:${s.port} antwortet"
                 else -> "Selbsttest: Loopback=${if (loopRes.isSuccess) "OK" else "FEHLER"}, LAN=$lanText"
             }
             onDone(summary)

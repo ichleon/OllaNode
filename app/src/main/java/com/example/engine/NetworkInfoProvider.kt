@@ -22,7 +22,8 @@ data class NetworkSnapshot(
     val localIp: String = "127.0.0.1",
     val allLocalIpv4s: List<String> = emptyList(),
     val isWifiConnected: Boolean = false,
-    val isVpnActive: Boolean = false
+    val isVpnActive: Boolean = false,
+    val debugSummary: String = ""
 )
 
 class NetworkInfoProvider(context: Context) {
@@ -36,7 +37,8 @@ class NetworkInfoProvider(context: Context) {
     private val activityManager =
         appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
 
-    private val _snapshot = MutableStateFlow(readSnapshot())
+    // Avoid NetworkInterface enumeration on main thread during Application.onCreate()
+    private val _snapshot = MutableStateFlow(NetworkSnapshot())
     val snapshot: StateFlow<NetworkSnapshot> = _snapshot.asStateFlow()
 
     private var lanCallbackRegistered = false
@@ -82,7 +84,6 @@ class NetworkInfoProvider(context: Context) {
                 }
             }
         }
-        refresh()
     }
 
     fun stopObserving() {
@@ -131,11 +132,18 @@ class NetworkInfoProvider(context: Context) {
         var primaryLanIp: String? = null
         var vpnIp: String? = null
         val foundInterfaces = linkedMapOf<String, String>()
+        val debugNotes = mutableListOf<String>()
 
-        if (cm != null) {
-            runCatching {
+        if (cm == null) {
+            debugNotes.add("ConnectivityManager=null")
+        } else {
+            try {
+                val active = cm.activeNetwork
+                val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+                debugNotes.add("Aktiv: ${describeTransports(activeCaps)}")
+
                 val networks = buildList {
-                    cm.activeNetwork?.let { add(it) }
+                    active?.let { add(it) }
                     @Suppress("DEPRECATION")
                     cm.allNetworks.forEach { if (!contains(it)) add(it) }
                 }
@@ -143,10 +151,12 @@ class NetworkInfoProvider(context: Context) {
                     val caps = cm.getNetworkCapabilities(net) ?: continue
                     val linkProps = cm.getLinkProperties(net)
                     val ifaceName = linkProps?.interfaceName ?: "net"
-                    val ipv4 = linkProps?.linkAddresses
+                    val allV4 = linkProps?.linkAddresses
                         ?.mapNotNull { it.address as? Inet4Address }
-                        ?.firstOrNull { isPrivateOrCgnatIpv4(it) }
-                        ?.hostAddress
+                        ?.filter { isUsableIpv4(it) }
+                        .orEmpty()
+                    val preferredV4 = allV4.firstOrNull { isPrivateOrCgnatIpv4(it) } ?: allV4.firstOrNull()
+                    val ipv4 = preferredV4?.hostAddress
 
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                         isVpn = true
@@ -157,42 +167,49 @@ class NetworkInfoProvider(context: Context) {
                         continue
                     }
 
-                    val isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)
-                    if (isLanTransport) {
-                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                        ) {
-                            isWifi = true
-                        }
+                    val isWifiOrEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    val isBt = caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+                    if (isWifiOrEth || isBt) {
+                        if (isWifiOrEth) isWifi = true
                         if (!ipv4.isNullOrBlank()) {
                             foundInterfaces.putIfAbsent(ifaceName, ipv4)
-                            if (primaryLanIp == null &&
-                                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
-                            ) {
+                            if (primaryLanIp == null && isWifiOrEth) {
                                 primaryLanIp = ipv4
                             }
+                        } else if (isWifiOrEth) {
+                            val rawAddrs = linkProps?.linkAddresses
+                                ?.joinToString(",") { it.address.hostAddress.orEmpty() }
+                                .orEmpty()
+                            debugNotes.add("$ifaceName ohne IPv4 (addrs=[$rawAddrs])")
                         }
                     }
                 }
+            } catch (e: Exception) {
+                debugNotes.add("CM-Fehler: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
 
-        val fallbackList = enumerateInterfaceIpv4s()
-        for ((_, name, ip) in fallbackList) {
+        // NetworkInterface scan (covers Hotspot/SoftAP, USB tether, Wi-Fi Direct, emulator eth0, etc.)
+        val ifaceResult = enumerateInterfaceIpv4s()
+        if (ifaceResult.error != null) {
+            debugNotes.add("IF-Fehler: ${ifaceResult.error}")
+        }
+        for ((_, name, ip) in ifaceResult.items) {
             val label = if (isVpnInterfaceName(name)) "$name (vpn)" else name
             if (foundInterfaces.values.none { it == ip }) {
                 foundInterfaces.putIfAbsent(label, ip)
             }
         }
+        if (ifaceResult.items.isEmpty() && ifaceResult.seenNames.isNotEmpty()) {
+            debugNotes.add("IFs ohne IPv4: ${ifaceResult.seenNames.take(6).joinToString(",")}")
+        }
 
-        val bestFallbackIp = fallbackList
+        val bestFallbackIp = ifaceResult.items
             .sortedBy { it.first }
             .firstOrNull()?.third
 
-        // Last-resort Wi-Fi IPv4 via WifiManager (covers cases where LinkProperties/NetworkInterface are delayed)
+        // Last-resort Wi-Fi IPv4 via WifiManager
         val wifiMgrIp = if (primaryLanIp == null && bestFallbackIp == null) {
             readWifiManagerIpv4()
         } else {
@@ -208,38 +225,60 @@ class NetworkInfoProvider(context: Context) {
             ?: vpnIp
 
         val formattedList = foundInterfaces.entries.map { "${it.key}: ${it.value}" }
+        val summary = buildString {
+            append(debugNotes.joinToString(" | "))
+            if (resolvedIp == null) {
+                if (isNotEmpty()) append(" | ")
+                append("Keine IPv4 gefunden")
+            }
+        }
 
         return NetworkSnapshot(
             localIp = resolvedIp ?: "127.0.0.1",
             allLocalIpv4s = formattedList,
             isWifiConnected = isWifi || (resolvedIp != null && resolvedIp != "127.0.0.1"),
-            isVpnActive = isVpn
+            isVpnActive = isVpn,
+            debugSummary = summary
         )
     }
 
-    /**
-     * Returns Triple(priority, interfaceName, ipv4Address) ordered from most-preferred LAN interface
-     * (wlan/eth) to hotspot/tethering interfaces to mesh VPNs (Tailscale/WireGuard).
-     */
-    private fun enumerateInterfaceIpv4s(): List<Triple<Int, String, String>> {
-        return runCatching {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
-            val candidates = mutableListOf<Triple<Int, String, String>>()
-            val blockedPrefixes = listOf("lo", "rmnet", "ccmni", "dummy", "v4-", "sit", "ip6tnl")
+    private data class InterfaceScanResult(
+        val items: List<Triple<Int, String, String>>,
+        val seenNames: List<String>,
+        val error: String?
+    )
+
+    private fun enumerateInterfaceIpv4s(): InterfaceScanResult {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+                ?: return InterfaceScanResult(emptyList(), emptyList(), "getNetworkInterfaces=null")
+            val preferredCandidates = mutableListOf<Triple<Int, String, String>>()
+            val secondaryCandidates = mutableListOf<Triple<Int, String, String>>()
+            val seen = mutableListOf<String>()
+            val blockedPrefixes = listOf("lo", "rmnet", "ccmni", "dummy", "sit", "ip6tnl")
             for (nif in interfaces) {
                 val name = nif.name.lowercase(Locale.ROOT)
-                if (!nif.isUp || nif.isLoopback || blockedPrefixes.any { name.startsWith(it) }) continue
+                if (nif.isLoopback || blockedPrefixes.any { name.startsWith(it) }) continue
+                seen.add(name)
                 val addrs = nif.inetAddresses
                 for (addr in addrs) {
-                    if (addr is Inet4Address && isPrivateOrCgnatIpv4(addr)) {
+                    if (addr is Inet4Address && isUsableIpv4(addr)) {
                         val host = addr.hostAddress ?: continue
                         val priority = classifyInterfacePriority(name)
-                        candidates.add(Triple(priority, name, host))
+                        val tuple = Triple(priority, name, host)
+                        if (nif.isUp && isPrivateOrCgnatIpv4(addr)) {
+                            preferredCandidates.add(tuple)
+                        } else {
+                            secondaryCandidates.add(Triple(priority + 10, name, host))
+                        }
                     }
                 }
             }
-            candidates.sortedBy { it.first }
-        }.getOrDefault(emptyList())
+            val merged = (preferredCandidates + secondaryCandidates).sortedBy { it.first }
+            InterfaceScanResult(merged, seen, null)
+        } catch (e: Exception) {
+            InterfaceScanResult(emptyList(), emptyList(), "${e.javaClass.simpleName}: ${e.message}")
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -254,6 +293,17 @@ class NetworkInfoProvider(context: Context) {
                 formatted
             }
         }.getOrNull()
+    }
+
+    private fun describeTransports(caps: NetworkCapabilities?): String {
+        if (caps == null) return "keines"
+        val tags = mutableListOf<String>()
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) tags.add("WIFI")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) tags.add("ETH")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) tags.add("MOBIL")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) tags.add("VPN")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) tags.add("BT")
+        return if (tags.isEmpty()) "sonstige" else tags.joinToString("+")
     }
 
     companion object {
@@ -279,29 +329,41 @@ class NetworkInfoProvider(context: Context) {
             }
         }
 
-        fun isPrivateOrCgnatIpv4(address: Inet4Address): Boolean {
+        fun isUsableIpv4(address: Inet4Address): Boolean {
             if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isAnyLocalAddress) {
                 return false
             }
             val host = address.hostAddress ?: return false
+            return isValidIpv4Format(host) && !host.startsWith("127.") && !host.startsWith("0.") && !host.startsWith("169.254.")
+        }
+
+        fun isPrivateOrCgnatIpv4(address: Inet4Address): Boolean {
+            if (!isUsableIpv4(address)) return false
+            val host = address.hostAddress ?: return false
             return isPrivateOrCgnatIpv4String(host)
         }
 
-        fun isPrivateOrCgnatIpv4String(ipv4: String): Boolean {
-            val parts = ipv4.split(".")
+        fun isValidIpv4Format(ipv4: String): Boolean {
+            val parts = ipv4.trim().split(".")
             if (parts.size != 4) return false
-            val b0 = parts[0].toIntOrNull() ?: return false
-            val b1 = parts[1].toIntOrNull() ?: return false
-            val b2 = parts[2].toIntOrNull() ?: return false
-            val b3 = parts[3].toIntOrNull() ?: return false
-            if (b0 !in 0..255 || b1 !in 0..255 || b2 !in 0..255 || b3 !in 0..255) return false
+            return parts.all { part ->
+                val num = part.toIntOrNull()
+                num != null && num in 0..255 && part == num.toString()
+            }
+        }
+
+        fun isPrivateOrCgnatIpv4String(ipv4: String): Boolean {
+            if (!isValidIpv4Format(ipv4)) return false
+            val parts = ipv4.trim().split(".")
+            val b0 = parts[0].toInt()
+            val b1 = parts[1].toInt()
             if (b0 == 0 || b0 == 127) return false
-            if (b0 == 169 && b1 == 254) return false // link-local
+            if (b0 == 169 && b1 == 254) return false
             return when {
-                b0 == 10 -> true // 10.0.0.0/8
-                b0 == 172 && b1 in 16..31 -> true // 172.16.0.0/12
-                b0 == 192 && b1 == 168 -> true // 192.168.0.0/16
-                b0 == 100 && b1 in 64..127 -> true // 100.64.0.0/10 (Tailscale / CGNAT)
+                b0 == 10 -> true
+                b0 == 172 && b1 in 16..31 -> true
+                b0 == 192 && b1 == 168 -> true
+                b0 == 100 && b1 in 64..127 -> true
                 else -> false
             }
         }

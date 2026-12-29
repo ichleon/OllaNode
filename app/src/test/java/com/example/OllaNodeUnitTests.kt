@@ -203,4 +203,23 @@ class OllaNodeUnitTests {
                 com.example.engine.NetworkInfoProvider.classifyInterfacePriority("tun0")
         )
     }
+
+    @Test
+    fun serverBaseUrlPrecedenceAndValidationWork() {
+        assertTrue(com.example.engine.NetworkInfoProvider.isValidIpv4Format("192.168.178.42"))
+        assertEquals(false, com.example.engine.NetworkInfoProvider.isValidIpv4Format("192.168.01.1"))
+        assertEquals(false, com.example.engine.NetworkInfoProvider.isValidIpv4Format("999.1.1.1"))
+
+        val autoState = com.example.data.model.ServerRuntimeState(
+            localIp = "192.168.178.10",
+            bindAllInterfaces = true
+        )
+        assertEquals("http://192.168.178.10:11434", autoState.baseUrl)
+
+        val manualState = autoState.copy(manualBindIp = "192.168.178.99")
+        assertEquals("http://192.168.178.99:11434", manualState.baseUrl)
+
+        val localOnlyState = manualState.copy(bindAllInterfaces = false)
+        assertEquals("http://127.0.0.1:11434", localOnlyState.baseUrl)
+    }
 }

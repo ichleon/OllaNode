@@ -3,6 +3,7 @@ package com.example.data.model
 data class ServerSettings(
     val port: Int = 11434,
     val bindAllInterfaces: Boolean = true,
+    val manualBindIp: String = "",
     val corsAllowed: Boolean = true,
     val keepAwake: Boolean = true,
     val autoStartOnBoot: Boolean = false,
@@ -24,7 +25,11 @@ data class ServerSettings(
     val voiceSpeakTerminalReplies: Boolean = false
 ) {
     val bindAddress: String
-        get() = if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1"
+        get() = when {
+            !bindAllInterfaces -> "127.0.0.1"
+            manualBindIp.isNotBlank() -> manualBindIp.trim()
+            else -> "0.0.0.0"
+        }
 }
 
 enum class ServerStatus {
@@ -37,7 +42,9 @@ enum class ServerStatus {
 data class ServerRuntimeState(
     val status: ServerStatus = ServerStatus.STOPPED,
     val localIp: String = "127.0.0.1",
+    val manualBindIp: String = "",
     val allLocalIpv4s: List<String> = emptyList(),
+    val networkDebugInfo: String = "",
     val isWifiConnected: Boolean = false,
     val isVpnActive: Boolean = false,
     val isLocalNetworkPermissionGranted: Boolean = true,
@@ -60,11 +67,16 @@ data class ServerRuntimeState(
     val errorMessage: String? = null,
     val isNativeEngineReady: Boolean = false
 ) {
-    val baseUrl: String
-        get() {
-            val host = if (bindAllInterfaces && localIp.isNotBlank()) localIp else "127.0.0.1"
-            return "http://$host:$port"
+    val effectiveHost: String
+        get() = when {
+            !bindAllInterfaces -> "127.0.0.1"
+            manualBindIp.isNotBlank() -> manualBindIp.trim()
+            localIp.isNotBlank() -> localIp
+            else -> "127.0.0.1"
         }
+
+    val baseUrl: String
+        get() = "http://$effectiveHost:$port"
 
     val localLoopbackUrl: String
         get() = "http://127.0.0.1:$port"

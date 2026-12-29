@@ -133,25 +133,25 @@ class OllamaForegroundService : Service() {
         serviceScope.launch(Dispatchers.IO) {
             container.networkInfo.refresh()
             val detectedLanIp = container.networkInfo.snapshot.value.localIp
+            val targetLanIp = settings.manualBindIp.trim().ifBlank { detectedLanIp }
             val startResult = container.httpServer.start(
                 bindAllInterfaces = settings.bindAllInterfaces,
                 port = settings.port,
-                preferredLanIp = detectedLanIp
+                preferredLanIp = targetLanIp
             )
             if (startResult.isSuccess) {
                 val endpoint = startResult.getOrNull()
                 container.refreshRuntimeSnapshot()
-                val localIp = container.networkInfo.snapshot.value.localIp
                 val loopRes = container.httpServer.selfCheckHost("127.0.0.1", settings.port)
-                val lanRes = if (settings.bindAllInterfaces && localIp != "127.0.0.1") {
-                    container.httpServer.selfCheckHost(localIp, settings.port)
+                val lanRes = if (settings.bindAllInterfaces && targetLanIp != "127.0.0.1") {
+                    container.httpServer.selfCheckHost(targetLanIp, settings.port)
                 } else {
                     null
                 }
                 val selfOk = loopRes.isSuccess
                 val lanText = when {
                     !settings.bindAllInterfaces -> "Deaktiviert (nur 127.0.0.1)"
-                    localIp == "127.0.0.1" -> "Keine WLAN-IP gefunden"
+                    targetLanIp == "127.0.0.1" -> "Keine WLAN-/Hotspot-IP gefunden"
                     lanRes == null -> "Übersprungen"
                     lanRes.isSuccess -> "OK (${lanRes.getOrNull()} ms)"
                     else -> "Blockiert: ${lanRes.exceptionOrNull()?.message ?: "Timeout"}"

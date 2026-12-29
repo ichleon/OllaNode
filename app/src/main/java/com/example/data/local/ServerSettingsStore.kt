@@ -23,6 +23,7 @@ class ServerSettingsStore(context: Context) {
         return ServerSettings(
             port = prefs.getInt(KEY_PORT, 11434).coerceIn(1024, 65535),
             bindAllInterfaces = prefs.getBoolean(KEY_BIND_ALL, true),
+            manualBindIp = prefs.getString(KEY_MANUAL_BIND_IP, "")?.trim().orEmpty(),
             corsAllowed = prefs.getBoolean(KEY_CORS, true),
             keepAwake = prefs.getBoolean(KEY_KEEP_AWAKE, true),
             autoStartOnBoot = prefs.getBoolean(KEY_AUTO_START, false),
@@ -51,6 +52,7 @@ class ServerSettingsStore(context: Context) {
         prefs.edit()
             .putInt(KEY_PORT, next.port.coerceIn(1024, 65535))
             .putBoolean(KEY_BIND_ALL, next.bindAllInterfaces)
+            .putString(KEY_MANUAL_BIND_IP, next.manualBindIp.trim())
             .putBoolean(KEY_CORS, next.corsAllowed)
             .putBoolean(KEY_KEEP_AWAKE, next.keepAwake)
             .putBoolean(KEY_AUTO_START, next.autoStartOnBoot)
@@ -95,6 +97,7 @@ class ServerSettingsStore(context: Context) {
         private const val PREFS_NAME = "ollanode_server_prefs"
         private const val KEY_PORT = "port"
         private const val KEY_BIND_ALL = "bind_all"
+        private const val KEY_MANUAL_BIND_IP = "manual_bind_ip"
         private const val KEY_CORS = "cors_allowed"
         private const val KEY_KEEP_AWAKE = "keep_awake"
         private const val KEY_AUTO_START = "auto_start_boot"

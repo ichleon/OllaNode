@@ -351,9 +351,15 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                             runtime = runtime,
                             settings = settings,
                             onToggleServer = ::handleToggleServer,
-                            onApplyConfig = { port, bindAll, cors ->
-                                viewModel.applyServerConfig(port, bindAll, cors)
+                            onApplyConfig = { port, bindAll, cors, manualIp ->
+                                viewModel.applyServerConfig(port, bindAll, cors, manualIp)
                                 if (bindAll && Build.VERSION.SDK_INT >= NetworkInfoProvider.ANDROID_17_API_LEVEL) {
+                                    handleRequestLocalNetworkPermission()
+                                }
+                            },
+                            onEnableLanBinding = {
+                                viewModel.enableLanBindingNow()
+                                if (Build.VERSION.SDK_INT >= NetworkInfoProvider.ANDROID_17_API_LEVEL) {
                                     handleRequestLocalNetworkPermission()
                                 }
                             },
