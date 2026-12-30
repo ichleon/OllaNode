@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -560,6 +561,9 @@ private fun EndpointsQrCard(
     val qrBitmap = remember(runtime.baseUrl) {
         QrCodeGenerator.generate(runtime.baseUrl, sizePx = 384)
     }
+    val hasLanUrl = runtime.bindAllInterfaces && runtime.effectiveHost != "127.0.0.1"
+    val isRunning = runtime.status == ServerStatus.RUNNING
+    val isStarting = runtime.status == ServerStatus.STARTING
 
     TerminalCard {
         SectionHeader(
@@ -576,7 +580,7 @@ private fun EndpointsQrCard(
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = Color(0xFFE6F1F5),
-                modifier = Modifier.size(124.dp)
+                modifier = Modifier.size(120.dp)
             ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(6.dp)) {
                     if (qrBitmap != null) {
@@ -596,23 +600,74 @@ private fun EndpointsQrCard(
                 }
             }
 
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val statusLabel = when {
+                    isRunning && hasLanUrl -> "WLAN aktiv"
+                    isRunning -> "Nur lokal aktiv"
+                    isStarting -> "Startet…"
+                    else -> "Server gestoppt"
+                }
+                val statusColor = when {
+                    isRunning && hasLanUrl -> MaterialTheme.colorScheme.primary
+                    isRunning -> MaterialTheme.colorScheme.tertiary
+                    isStarting -> MaterialTheme.colorScheme.secondary
+                    else -> MaterialTheme.colorScheme.tertiary
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = statusColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f))
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = statusColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
                 Text(
-                    text = "Im selben WLAN öffnen:",
+                    text = if (hasLanUrl) {
+                        "Im selben WLAN erreichbar. Scanne den QR-Code oder nutze die WLAN Base-URL unten."
+                    } else {
+                        "Aktuell nur über Loopback erreichbar. Prüfe die WLAN-Freigabe unten."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                EndpointCopyRow(
-                    label = "Web-UI",
-                    value = runtime.baseUrl,
-                    onCopy = { onCopy("Web-UI URL", runtime.baseUrl) }
-                )
-                EndpointCopyRow(
-                    label = "Lokal",
-                    value = runtime.localLoopbackUrl,
-                    onCopy = { onCopy("Loopback URL", runtime.localLoopbackUrl) }
-                )
+
+                if (hasLanUrl && !isRunning && !isStarting) {
+                    Text(
+                        text = "Tippe oben auf „Server starten“, damit die WLAN-URL antwortet.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
             }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            EndpointCopyRow(
+                label = if (hasLanUrl) {
+                    "WLAN Base-URL (für PC / Tablet / andere Geräte)"
+                } else {
+                    "Aktive Base-URL"
+                },
+                value = runtime.baseUrl,
+                isPrimary = hasLanUrl,
+                onCopy = { onCopy("WLAN Base-URL", runtime.baseUrl) }
+            )
+            EndpointCopyRow(
+                label = "Nur dieses Handy (Loopback)",
+                value = runtime.localLoopbackUrl,
+                isPrimary = false,
+                onCopy = { onCopy("Loopback URL", runtime.localLoopbackUrl) }
+            )
         }
 
         val extraUrls = runtime.allLocalIpv4s
@@ -631,6 +686,7 @@ private fun EndpointsQrCard(
                     EndpointCopyRow(
                         label = "Netzwerk ($iface)",
                         value = url,
+                        isPrimary = false,
                         onCopy = { onCopy("Netzwerk-URL ($iface)", url) }
                     )
                 }
@@ -685,7 +741,7 @@ private fun EndpointsQrCard(
                     text = runtime.curlExample,
                     style = MonoStyles.LogLine,
                     color = MaterialTheme.colorScheme.primary,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
@@ -749,34 +805,64 @@ private fun EndpointsQrCard(
 private fun EndpointCopyRow(
     label: String,
     value: String,
+    isPrimary: Boolean = false,
     onCopy: () -> Unit
 ) {
+    val borderColor = if (isPrimary) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val containerColor = if (isPrimary) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+    }
+    val labelColor = if (isPrimary) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val valueColor = if (isPrimary) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
     Surface(
         onClick = onCopy,
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Normal
+                    ),
+                    color = labelColor
+                )
                 Text(
                     text = value,
                     style = MonoStyles.LogLine,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    color = valueColor,
+                    maxLines = 2
                 )
             }
+            Spacer(Modifier.width(8.dp))
             Icon(
                 imageVector = Icons.Default.ContentCopy,
                 contentDescription = stringResource(R.string.cd_copy),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp)
+                tint = if (isPrimary) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
             )
         }
     }
