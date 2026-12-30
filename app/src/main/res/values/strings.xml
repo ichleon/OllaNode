@@ -17,6 +17,15 @@
     <string name="notif_action_copy">URL kopieren</string>
     <string name="notif_no_model">Kein Modell geladen</string>
 
+    <!-- Download Notification -->
+    <string name="notif_dl_channel_name">Modell-Downloads</string>
+    <string name="notif_dl_channel_desc">Fortschritt laufender GGUF-Modell-Downloads im Hintergrund</string>
+    <string name="notif_dl_preparing">Download wird vorbereitet…</string>
+    <string name="notif_dl_done_title">Download abgeschlossen</string>
+    <string name="notif_dl_error_title">Download unterbrochen</string>
+    <string name="notif_dl_cancel_all">Alle abbrechen</string>
+    <string name="models_download_background_hint">Läuft im Hintergrund weiter — auch bei gesperrtem Bildschirm.</string>
+
     <!-- Server Screen -->
     <string name="server_status_online">ONLINE</string>
     <string name="server_status_starting">STARTET</string>

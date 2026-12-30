@@ -268,7 +268,9 @@ class OllamaHttpServer(
                 client.soTimeout = 120_000
                 method = req.method
                 rawPath = req.path
-                val cleanPath = rawPath.substringBefore('?')
+                val cleanPath = rawPath.substringBefore('?').let {
+                    if (it.length > 1) it.trimEnd('/') else it
+                }
                 preview = req.body.take(180)
                 val cors = settingsStore.current.corsAllowed
 
@@ -513,6 +515,184 @@ class OllamaHttpServer(
                         writeJson(output, 200, "OK", JSONObject().put("logs", arr).toString(), cors)
                     }
 
+                    // --- OpenAI-compatible endpoints (/v1/*, /api/*, and bare paths for n8n & OpenAI SDKs) ---
+                    method == "GET" && cleanPath in setOf("/v1/models", "/api/models", "/models") -> {
+                        statusCode = 200
+                        val models = repository.getAllModels()
+                        writeJson(output, 200, "OK", OpenAiCompatFormatter.buildModelsListJson(models).toString(), cors)
+                    }
+
+                    method == "GET" && (
+                        cleanPath.startsWith("/v1/models/") ||
+                            cleanPath.startsWith("/api/models/") ||
+                            cleanPath.startsWith("/models/")
+                        ) -> {
+                        val rawId = cleanPath.substringAfter("/models/")
+                        val decodedId = runCatching {
+                            java.net.URLDecoder.decode(rawId, Charsets.UTF_8.name())
+                        }.getOrDefault(rawId)
+                        modelName = decodedId
+                        val model = repository.getModelByName(decodedId)
+                        if (model == null) {
+                            statusCode = 404
+                            errorMsg = "The model '$decodedId' does not exist"
+                            writeJson(
+                                output,
+                                404,
+                                "Not Found",
+                                OpenAiCompatFormatter.openAiErrorJson(errorMsg, "invalid_request_error", "model_not_found"),
+                                cors
+                            )
+                        } else {
+                            statusCode = 200
+                            writeJson(output, 200, "OK", OpenAiCompatFormatter.buildSingleModelJson(model).toString(), cors)
+                        }
+                    }
+
+                    method == "POST" && cleanPath in setOf(
+                        "/v1/chat/completions",
+                        "/api/chat/completions",
+                        "/chat/completions"
+                    ) -> {
+                        val json = parseJsonObject(req.body)
+                        val requestedModel = json.optString("model")
+                        val messages = json.optJSONArray("messages") ?: JSONArray()
+                        val stream = json.optBoolean("stream", false)
+                        modelName = requestedModel.ifBlank { engine.loadedModel.value?.name.orEmpty() }
+
+                        val ensureResult = ensureModelLoaded(requestedModel)
+                        if (ensureResult.isFailure) {
+                            statusCode = 404
+                            errorMsg = ensureResult.exceptionOrNull()?.message ?: "Kein Modell geladen"
+                            writeJson(
+                                output,
+                                404,
+                                "Not Found",
+                                OpenAiCompatFormatter.openAiErrorJson(errorMsg, "invalid_request_error", "model_not_found"),
+                                cors
+                            )
+                        } else {
+                            val activeModelName = engine.loadedModel.value?.name ?: modelName
+                            val (formattedPrompt, sysOverride) = OpenAiCompatFormatter.parseChatMessages(messages)
+                            val baseParams = mergeOptions(json.optJSONObject("options"), sysOverride)
+                            val params = OpenAiCompatFormatter.mergeOpenAiParams(baseParams, json)
+                            statusCode = 200
+                            tokensOut = handleOpenAiChatCompletions(
+                                output = output,
+                                modelName = activeModelName,
+                                prompt = formattedPrompt,
+                                params = params,
+                                stream = stream,
+                                cors = cors
+                            )
+                        }
+                    }
+
+                    method == "POST" && cleanPath in setOf(
+                        "/v1/responses",
+                        "/api/responses",
+                        "/responses"
+                    ) -> {
+                        val json = parseJsonObject(req.body)
+                        val requestedModel = json.optString("model")
+                        val stream = json.optBoolean("stream", false)
+                        modelName = requestedModel.ifBlank { engine.loadedModel.value?.name.orEmpty() }
+
+                        val ensureResult = ensureModelLoaded(requestedModel)
+                        if (ensureResult.isFailure) {
+                            statusCode = 404
+                            errorMsg = ensureResult.exceptionOrNull()?.message ?: "Kein Modell geladen"
+                            writeJson(
+                                output,
+                                404,
+                                "Not Found",
+                                OpenAiCompatFormatter.openAiErrorJson(errorMsg, "invalid_request_error", "model_not_found"),
+                                cors
+                            )
+                        } else {
+                            val activeModelName = engine.loadedModel.value?.name ?: modelName
+                            val (formattedPrompt, sysOverride) = OpenAiCompatFormatter.parseResponsesInput(json)
+                            val baseParams = mergeOptions(json.optJSONObject("options"), sysOverride)
+                            val params = OpenAiCompatFormatter.mergeOpenAiParams(baseParams, json)
+                            statusCode = 200
+                            tokensOut = handleOpenAiResponses(
+                                output = output,
+                                modelName = activeModelName,
+                                prompt = formattedPrompt,
+                                params = params,
+                                stream = stream,
+                                cors = cors
+                            )
+                        }
+                    }
+
+                    method == "POST" && cleanPath in setOf(
+                        "/v1/completions",
+                        "/api/completions",
+                        "/completions"
+                    ) -> {
+                        val json = parseJsonObject(req.body)
+                        val requestedModel = json.optString("model")
+                        val promptText = when (val rawPrompt = json.opt("prompt")) {
+                            is String -> rawPrompt
+                            is JSONArray -> (0 until rawPrompt.length()).joinToString("\n") { rawPrompt.optString(it) }
+                            else -> ""
+                        }
+                        modelName = requestedModel.ifBlank { engine.loadedModel.value?.name.orEmpty() }
+
+                        val ensureResult = ensureModelLoaded(requestedModel)
+                        if (ensureResult.isFailure) {
+                            statusCode = 404
+                            errorMsg = ensureResult.exceptionOrNull()?.message ?: "Kein Modell geladen"
+                            writeJson(
+                                output,
+                                404,
+                                "Not Found",
+                                OpenAiCompatFormatter.openAiErrorJson(errorMsg, "invalid_request_error", "model_not_found"),
+                                cors
+                            )
+                        } else {
+                            val activeModelName = engine.loadedModel.value?.name ?: modelName
+                            val baseParams = mergeOptions(json.optJSONObject("options"), "")
+                            val params = OpenAiCompatFormatter.mergeOpenAiParams(baseParams, json)
+                            val completionId = OpenAiCompatFormatter.newId("cmpl-")
+                            val created = OpenAiCompatFormatter.unixNow()
+                            val sb = StringBuilder()
+                            var totalTokens = 0
+                            var errText: String? = null
+                            engine.generate(promptText, params).collect { chunk ->
+                                if (chunk.errorMessage != null) errText = chunk.errorMessage
+                                if (chunk.text.isNotEmpty()) {
+                                    sb.append(chunk.text)
+                                    totalTokens = chunk.tokensGenerated
+                                }
+                                if (chunk.isDone) totalTokens = chunk.tokensGenerated.coerceAtLeast(totalTokens)
+                            }
+                            tokensOut = totalTokens
+                            if (errText != null) {
+                                statusCode = 500
+                                errorMsg = errText.orEmpty()
+                                writeJson(
+                                    output,
+                                    500,
+                                    "Internal Server Error",
+                                    OpenAiCompatFormatter.openAiErrorJson(errorMsg, "server_error"),
+                                    cors
+                                )
+                            } else {
+                                statusCode = 200
+                                val resp = OpenAiCompatFormatter.buildTextCompletionJson(
+                                    id = completionId,
+                                    created = created,
+                                    modelName = activeModelName,
+                                    text = sb.toString(),
+                                    completionTokens = totalTokens
+                                )
+                                writeJson(output, 200, "OK", resp.toString(), cors)
+                            }
+                        }
+                    }
+
                     else -> {
                         statusCode = 404
                         errorMsg = "Endpoint not found: $cleanPath"
@@ -682,6 +862,258 @@ class OllamaHttpServer(
         return totalTokens
     }
 
+    private suspend fun handleOpenAiChatCompletions(
+        output: OutputStream,
+        modelName: String,
+        prompt: String,
+        params: GenerationParams,
+        stream: Boolean,
+        cors: Boolean
+    ): Int {
+        val completionId = OpenAiCompatFormatter.newId("chatcmpl-")
+        val created = OpenAiCompatFormatter.unixNow()
+        var totalTokens = 0
+        val sb = StringBuilder()
+        var errText: String? = null
+
+        if (stream) {
+            startSseHeader(output, cors)
+            val initialChunk = OpenAiCompatFormatter.buildChatCompletionChunkJson(
+                id = completionId,
+                created = created,
+                modelName = modelName,
+                delta = JSONObject().put("role", "assistant").put("content", ""),
+                finishReason = null
+            )
+            writeSseEvent(output, initialChunk.toString())
+        }
+
+        engine.generate(prompt, params).collect { chunk ->
+            if (chunk.errorMessage != null) errText = chunk.errorMessage
+            if (chunk.text.isNotEmpty()) {
+                sb.append(chunk.text)
+                totalTokens = chunk.tokensGenerated
+                if (stream) {
+                    val deltaChunk = OpenAiCompatFormatter.buildChatCompletionChunkJson(
+                        id = completionId,
+                        created = created,
+                        modelName = modelName,
+                        delta = JSONObject().put("content", chunk.text),
+                        finishReason = null
+                    )
+                    writeSseEvent(output, deltaChunk.toString())
+                }
+            }
+            if (chunk.isDone) {
+                totalTokens = chunk.tokensGenerated.coerceAtLeast(totalTokens)
+            }
+        }
+
+        if (stream) {
+            val endChunk = OpenAiCompatFormatter.buildChatCompletionChunkJson(
+                id = completionId,
+                created = created,
+                modelName = modelName,
+                delta = JSONObject(),
+                finishReason = if (errText != null) "length" else "stop"
+            )
+            writeSseEvent(output, endChunk.toString())
+            writeSseEvent(output, "[DONE]")
+        } else {
+            if (errText != null) {
+                writeJson(
+                    output,
+                    500,
+                    "Internal Server Error",
+                    OpenAiCompatFormatter.openAiErrorJson(errText.orEmpty(), "server_error"),
+                    cors
+                )
+            } else {
+                val resp = OpenAiCompatFormatter.buildChatCompletionJson(
+                    id = completionId,
+                    created = created,
+                    modelName = modelName,
+                    content = sb.toString(),
+                    completionTokens = totalTokens
+                )
+                writeJson(output, 200, "OK", resp.toString(), cors)
+            }
+        }
+        return totalTokens
+    }
+
+    private suspend fun handleOpenAiResponses(
+        output: OutputStream,
+        modelName: String,
+        prompt: String,
+        params: GenerationParams,
+        stream: Boolean,
+        cors: Boolean
+    ): Int {
+        val responseId = OpenAiCompatFormatter.newId("resp_")
+        val messageId = OpenAiCompatFormatter.newId("msg_")
+        val createdAt = OpenAiCompatFormatter.unixNow()
+        var totalTokens = 0
+        val sb = StringBuilder()
+        var errText: String? = null
+
+        if (stream) {
+            startSseHeader(output, cors)
+            val createdObj = OpenAiCompatFormatter.buildResponseObjectJson(
+                id = responseId,
+                createdAt = createdAt,
+                modelName = modelName,
+                status = "in_progress",
+                messageId = messageId,
+                text = "",
+                params = params,
+                includeOutputItem = false
+            )
+            writeSseEvent(
+                output,
+                JSONObject().put("type", "response.created").put("response", createdObj).toString(),
+                eventName = "response.created"
+            )
+            val itemObj = JSONObject()
+                .put("id", messageId)
+                .put("type", "message")
+                .put("status", "in_progress")
+                .put("role", "assistant")
+                .put("content", JSONArray())
+            writeSseEvent(
+                output,
+                JSONObject()
+                    .put("type", "response.output_item.added")
+                    .put("output_index", 0)
+                    .put("item", itemObj)
+                    .toString(),
+                eventName = "response.output_item.added"
+            )
+            val partObj = JSONObject()
+                .put("type", "output_text")
+                .put("text", "")
+                .put("annotations", JSONArray())
+            writeSseEvent(
+                output,
+                JSONObject()
+                    .put("type", "response.content_part.added")
+                    .put("item_id", messageId)
+                    .put("output_index", 0)
+                    .put("content_index", 0)
+                    .put("part", partObj)
+                    .toString(),
+                eventName = "response.content_part.added"
+            )
+        }
+
+        engine.generate(prompt, params).collect { chunk ->
+            if (chunk.errorMessage != null) errText = chunk.errorMessage
+            if (chunk.text.isNotEmpty()) {
+                sb.append(chunk.text)
+                totalTokens = chunk.tokensGenerated
+                if (stream) {
+                    writeSseEvent(
+                        output,
+                        JSONObject()
+                            .put("type", "response.output_text.delta")
+                            .put("item_id", messageId)
+                            .put("output_index", 0)
+                            .put("content_index", 0)
+                            .put("delta", chunk.text)
+                            .toString(),
+                        eventName = "response.output_text.delta"
+                    )
+                }
+            }
+            if (chunk.isDone) {
+                totalTokens = chunk.tokensGenerated.coerceAtLeast(totalTokens)
+            }
+        }
+
+        val fullText = sb.toString()
+        if (stream) {
+            writeSseEvent(
+                output,
+                JSONObject()
+                    .put("type", "response.output_text.done")
+                    .put("item_id", messageId)
+                    .put("output_index", 0)
+                    .put("content_index", 0)
+                    .put("text", fullText)
+                    .toString(),
+                eventName = "response.output_text.done"
+            )
+            val donePart = JSONObject()
+                .put("type", "output_text")
+                .put("text", fullText)
+                .put("annotations", JSONArray())
+            writeSseEvent(
+                output,
+                JSONObject()
+                    .put("type", "response.content_part.done")
+                    .put("item_id", messageId)
+                    .put("output_index", 0)
+                    .put("content_index", 0)
+                    .put("part", donePart)
+                    .toString(),
+                eventName = "response.content_part.done"
+            )
+            val doneItem = JSONObject()
+                .put("id", messageId)
+                .put("type", "message")
+                .put("status", if (errText != null) "failed" else "completed")
+                .put("role", "assistant")
+                .put("content", JSONArray().put(donePart))
+            writeSseEvent(
+                output,
+                JSONObject()
+                    .put("type", "response.output_item.done")
+                    .put("output_index", 0)
+                    .put("item", doneItem)
+                    .toString(),
+                eventName = "response.output_item.done"
+            )
+            val finalObj = OpenAiCompatFormatter.buildResponseObjectJson(
+                id = responseId,
+                createdAt = createdAt,
+                modelName = modelName,
+                status = if (errText != null) "failed" else "completed",
+                messageId = messageId,
+                text = fullText,
+                params = params,
+                outputTokens = totalTokens
+            )
+            writeSseEvent(
+                output,
+                JSONObject().put("type", "response.completed").put("response", finalObj).toString(),
+                eventName = "response.completed"
+            )
+        } else {
+            if (errText != null) {
+                writeJson(
+                    output,
+                    500,
+                    "Internal Server Error",
+                    OpenAiCompatFormatter.openAiErrorJson(errText.orEmpty(), "server_error"),
+                    cors
+                )
+            } else {
+                val resp = OpenAiCompatFormatter.buildResponseObjectJson(
+                    id = responseId,
+                    createdAt = createdAt,
+                    modelName = modelName,
+                    status = "completed",
+                    messageId = messageId,
+                    text = fullText,
+                    params = params,
+                    outputTokens = totalTokens
+                )
+                writeJson(output, 200, "OK", resp.toString(), cors)
+            }
+        }
+        return totalTokens
+    }
+
     private fun mergeOptions(options: JSONObject?, systemOverride: String): GenerationParams {
         val base = settingsStore.toGenerationParams(systemOverride)
         if (options == null) return base
@@ -721,21 +1153,51 @@ class OllamaHttpServer(
             }
         }
 
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
         val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 8 * 1024 * 1024) ?: 0
-        val bodyBytes = if (contentLength > 0) {
-            val buf = ByteArray(contentLength)
-            var offset = 0
-            while (offset < contentLength) {
-                val read = input.read(buf, offset, contentLength - offset)
-                if (read == -1) break
-                offset += read
+        val bodyBytes = when {
+            isChunked -> readChunkedBody(input)
+            contentLength > 0 -> {
+                val buf = ByteArray(contentLength)
+                var offset = 0
+                while (offset < contentLength) {
+                    val read = input.read(buf, offset, contentLength - offset)
+                    if (read == -1) break
+                    offset += read
+                }
+                buf.copyOf(offset)
             }
-            buf.copyOf(offset)
-        } else {
-            ByteArray(0)
+            else -> ByteArray(0)
         }
 
         return RawHttpRequest(method, path, headers, String(bodyBytes, Charsets.UTF_8))
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream, maxBytes: Int = 8 * 1024 * 1024): ByteArray {
+        val result = ByteArrayOutputStream()
+        while (result.size() < maxBytes) {
+            val sizeLine = StringBuilder()
+            while (true) {
+                val b = input.read()
+                if (b == -1) return result.toByteArray()
+                if (b == '\n'.code) break
+                if (b != '\r'.code) sizeLine.append(b.toChar())
+            }
+            val chunkSize = sizeLine.toString().substringBefore(';').trim().toIntOrNull(16) ?: break
+            if (chunkSize <= 0) break
+            var remaining = chunkSize.coerceAtMost(maxBytes - result.size())
+            val buf = ByteArray(minOf(remaining, 16 * 1024))
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read == -1) return result.toByteArray()
+                result.write(buf, 0, read)
+                remaining -= read
+            }
+            // consume trailing CRLF after chunk payload
+            input.read()
+            input.read()
+        }
+        return result.toByteArray()
     }
 
     private fun writeJson(output: OutputStream, code: Int, reason: String, json: String, cors: Boolean) {
@@ -758,7 +1220,7 @@ class OllamaHttpServer(
         if (cors) {
             sb.append("Access-Control-Allow-Origin: *\r\n")
             sb.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
-            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, OpenAI-Beta\r\n")
         }
         sb.append("\r\n")
         output.write(sb.toString().toByteArray(Charsets.UTF_8))
@@ -776,9 +1238,36 @@ class OllamaHttpServer(
         if (cors) {
             sb.append("Access-Control-Allow-Origin: *\r\n")
             sb.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
-            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, OpenAI-Beta\r\n")
         }
         sb.append("\r\n")
+        output.write(sb.toString().toByteArray(Charsets.UTF_8))
+        output.flush()
+    }
+
+    private fun startSseHeader(output: OutputStream, cors: Boolean) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 200 OK\r\n")
+        sb.append("Content-Type: text/event-stream; charset=utf-8\r\n")
+        sb.append("Cache-Control: no-cache\r\n")
+        sb.append("X-Accel-Buffering: no\r\n")
+        sb.append("Connection: close\r\n")
+        if (cors) {
+            sb.append("Access-Control-Allow-Origin: *\r\n")
+            sb.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+            sb.append("Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, OpenAI-Beta\r\n")
+        }
+        sb.append("\r\n")
+        output.write(sb.toString().toByteArray(Charsets.UTF_8))
+        output.flush()
+    }
+
+    private fun writeSseEvent(output: OutputStream, data: String, eventName: String? = null) {
+        val sb = StringBuilder()
+        if (!eventName.isNullOrBlank()) {
+            sb.append("event: ").append(eventName).append("\n")
+        }
+        sb.append("data: ").append(data).append("\n\n")
         output.write(sb.toString().toByteArray(Charsets.UTF_8))
         output.flush()
     }

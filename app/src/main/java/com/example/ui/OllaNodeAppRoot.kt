@@ -110,8 +110,41 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
     val logs by viewModel.requestLogs.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val lastVoiceReply by viewModel.lastVoiceReply.collectAsStateWithLifecycle()
+    val requestedTab by viewModel.requestedTab.collectAsStateWithLifecycle()
     var showVoiceSettings by remember { mutableStateOf(false) }
     var pendingMicMode by remember { mutableStateOf(VoiceCaptureMode.NONE) }
+    var pendingDownloadAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    LaunchedEffect(requestedTab) {
+        val target = requestedTab
+        if (target != null) {
+            currentTab = target
+            viewModel.consumeRequestedTab()
+        }
+    }
+
+    val downloadNotifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        val action = pendingDownloadAction
+        pendingDownloadAction = null
+        action?.invoke()
+    }
+
+    fun runWithNotificationPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                pendingDownloadAction = action
+                downloadNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        action()
+    }
 
     fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(
@@ -433,8 +466,12 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                                 onLoadModel = viewModel::loadModel,
                                 onUnloadModel = viewModel::unloadModel,
                                 onDeleteModel = viewModel::deleteModel,
-                                onDownloadCatalog = viewModel::downloadCatalogModel,
-                                onDownloadCustomUrl = viewModel::downloadCustomUrl,
+                                onDownloadCatalog = { model ->
+                                    runWithNotificationPermission { viewModel.downloadCatalogModel(model) }
+                                },
+                                onDownloadCustomUrl = { tag, url ->
+                                    runWithNotificationPermission { viewModel.downloadCustomUrl(tag, url) }
+                                },
                                 onCancelDownload = viewModel::cancelDownload,
                                 onImportSafUri = viewModel::importSafModel
                             )

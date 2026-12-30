@@ -16,6 +16,8 @@ import com.example.data.model.ServerRuntimeState
 import com.example.data.model.ServerSettings
 import com.example.data.model.ServerStatus
 import com.example.engine.AndroidVoiceEngine
+import com.example.engine.DownloadEvent
+import com.example.engine.ModelDownloadManager
 import com.example.engine.ParsedSlashCommand
 import com.example.engine.SlashCommandParser
 import com.example.engine.VoiceCaptureMode
@@ -81,12 +83,35 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     private val _exportEvents = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 4)
     val exportEvents: SharedFlow<Pair<String, String>> = _exportEvents.asSharedFlow()
 
+    private val _requestedTab = MutableStateFlow<OllaTab?>(null)
+    val requestedTab: StateFlow<OllaTab?> = _requestedTab.asStateFlow()
+
     private var activeGenJob: Job? = null
     private var autoListenJob: Job? = null
     private var autoListenSuppressed = false
 
     init {
         voiceEngine.refreshAvailability(settingsStore.current)
+        viewModelScope.launch {
+            downloader.events.collect { event ->
+                when (event) {
+                    is DownloadEvent.Completed -> emitToast("${event.model.name} erfolgreich heruntergeladen")
+                    is DownloadEvent.Failed -> {
+                        val suffix = if (event.partialPreserved) " (Fortschritt gespeichert)" else ""
+                        emitToast("${event.tag}: ${event.message}$suffix")
+                    }
+                    is DownloadEvent.Cancelled -> emitToast("Download abgebrochen")
+                }
+            }
+        }
+    }
+
+    fun requestOpenTab(tab: OllaTab) {
+        _requestedTab.value = tab
+    }
+
+    fun consumeRequestedTab() {
+        _requestedTab.value = null
     }
 
     fun refreshSystemStatus() {
@@ -675,44 +700,48 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun downloadCatalogModel(model: CatalogModel) {
-        viewModelScope.launch {
-            val res = downloader.downloadGguf(
-                tag = model.tag,
-                url = model.downloadUrl,
-                fileName = model.fileName,
-                family = model.family,
-                parameterSize = model.parameterSize,
-                quantization = model.quantization
-            )
-            res.onSuccess { entity ->
-                repository.upsertModel(entity)
-                emitToast("${entity.name} erfolgreich heruntergeladen")
-            }.onFailure { err ->
-                emitToast(err.message ?: "Download abgebrochen/fehlgeschlagen")
-            }
+        if (downloader.isDownloading(model.tag)) {
+            emitToast("Download für ${model.tag} läuft bereits")
+            return
         }
+        container.requestStartModelDownload(
+            tag = model.tag,
+            url = model.downloadUrl,
+            fileName = model.fileName,
+            family = model.family,
+            parameterSize = model.parameterSize,
+            quantization = model.quantization,
+            context = app
+        )
+        emitToast("Hintergrund-Download gestartet: ${model.tag}")
     }
 
     fun downloadCustomUrl(tag: String, url: String) {
-        if (tag.isBlank() || url.isBlank()) {
+        val cleanTag = tag.trim()
+        val cleanUrl = url.trim()
+        if (cleanTag.isBlank() || cleanUrl.isBlank()) {
             emitToast("Tag und .gguf-URL erforderlich")
             return
         }
-        val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "${tag.replace(':', '-')}.gguf" }
-        viewModelScope.launch {
-            val res = downloader.downloadGguf(tag = tag.trim(), url = url.trim(), fileName = fileName)
-            res.onSuccess { entity ->
-                repository.upsertModel(entity)
-                emitToast("${entity.name} installiert")
-            }.onFailure { err ->
-                emitToast(err.message ?: "Download fehlgeschlagen")
-            }
+        if (downloader.isDownloading(cleanTag)) {
+            emitToast("Download für $cleanTag läuft bereits")
+            return
         }
+        val fileName = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank { "${cleanTag.replace(':', '-')}.gguf" }
+        container.requestStartModelDownload(
+            tag = cleanTag,
+            url = cleanUrl,
+            fileName = fileName,
+            family = ModelDownloadManager.inferFamily(fileName),
+            parameterSize = ModelDownloadManager.inferParamSize(fileName),
+            quantization = ModelDownloadManager.inferQuantization(fileName),
+            context = app
+        )
+        emitToast("Hintergrund-Download gestartet: $cleanTag")
     }
 
     fun cancelDownload(tag: String) {
-        downloader.cancelDownload(tag)
-        emitToast("Download abgebrochen")
+        container.requestCancelModelDownload(tag, app)
     }
 
     fun importSafModel(uri: Uri) {

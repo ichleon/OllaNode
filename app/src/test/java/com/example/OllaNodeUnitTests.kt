@@ -222,4 +222,94 @@ class OllaNodeUnitTests {
         val localOnlyState = manualState.copy(bindAllInterfaces = false)
         assertEquals("http://127.0.0.1:11434", localOnlyState.baseUrl)
     }
+
+    @Test
+    fun parseContentRangeTotalParsesValidAndInvalidHeaders() {
+        assertEquals(8_128_000_000L, ModelDownloadManager.parseContentRangeTotal("bytes 1024-8127999999/8128000000"))
+        assertEquals(null, ModelDownloadManager.parseContentRangeTotal("bytes 0-100/*"))
+        assertEquals(null, ModelDownloadManager.parseContentRangeTotal(null))
+        assertEquals(null, ModelDownloadManager.parseContentRangeTotal(""))
+        assertEquals(null, ModelDownloadManager.parseContentRangeTotal("bytes 0-100/invalid"))
+    }
+
+    @Test
+    fun openAiCompatFormatterParsesChatAndResponsesAndBuildsValidJson() {
+        val chatMessages = org.json.JSONArray()
+            .put(org.json.JSONObject().put("role", "system").put("content", "Sei kurz."))
+            .put(
+                org.json.JSONObject()
+                    .put("role", "user")
+                    .put(
+                        "content",
+                        org.json.JSONArray()
+                            .put(org.json.JSONObject().put("type", "text").put("text", "Hallo"))
+                            .put(org.json.JSONObject().put("type", "input_text").put("text", "Welt"))
+                    )
+            )
+        val (chatPrompt, chatSys) = com.example.server.OpenAiCompatFormatter.parseChatMessages(chatMessages)
+        assertEquals("Sei kurz.", chatSys)
+        assertEquals("User: Hallo\nWelt", chatPrompt)
+
+        val responsesBody = org.json.JSONObject()
+            .put("model", "qwen2.5:3b")
+            .put("instructions", "Antworte auf Deutsch.")
+            .put(
+                "input",
+                org.json.JSONArray()
+                    .put(
+                        org.json.JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "content",
+                                org.json.JSONArray()
+                                    .put(org.json.JSONObject().put("type", "input_text").put("text", "Wie spät?"))
+                            )
+                    )
+            )
+            .put("temperature", 0.3)
+            .put("max_output_tokens", 128)
+        val (respPrompt, respSys) = com.example.server.OpenAiCompatFormatter.parseResponsesInput(responsesBody)
+        assertEquals("Antworte auf Deutsch.", respSys)
+        assertEquals("User: Wie spät?", respPrompt)
+
+        val merged = com.example.server.OpenAiCompatFormatter.mergeOpenAiParams(
+            com.example.data.model.GenerationParams(),
+            responsesBody
+        )
+        assertEquals(0.3f, merged.temperature, 0.01f)
+        assertEquals(128, merged.maxTokens)
+
+        val respJson = com.example.server.OpenAiCompatFormatter.buildResponseObjectJson(
+            id = "resp_test",
+            createdAt = 1000L,
+            modelName = "qwen2.5:3b",
+            status = "completed",
+            messageId = "msg_test",
+            text = "Es ist 18:47 Uhr.",
+            params = merged,
+            outputTokens = 7
+        )
+        assertEquals("response", respJson.getString("object"))
+        assertEquals("completed", respJson.getString("status"))
+        assertEquals("Es ist 18:47 Uhr.", respJson.getString("output_text"))
+        assertEquals(7, respJson.getJSONObject("usage").getInt("output_tokens"))
+        assertEquals(
+            "output_text",
+            respJson.getJSONArray("output").getJSONObject(0).getJSONArray("content").getJSONObject(0).getString("type")
+        )
+
+        val completionJson = com.example.server.OpenAiCompatFormatter.buildChatCompletionJson(
+            id = "chatcmpl-test",
+            created = 1000L,
+            modelName = "qwen2.5:3b",
+            content = "Hi!",
+            completionTokens = 2
+        )
+        assertEquals("chat.completion", completionJson.getString("object"))
+        assertEquals(
+            "Hi!",
+            completionJson.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+        )
+        assertEquals(2, completionJson.getJSONObject("usage").getInt("completion_tokens"))
+    }
 }

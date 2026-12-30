@@ -1,12 +1,15 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import com.example.service.ModelDownloadForegroundService
 import com.example.ui.OllaNodeAppRoot
 import com.example.ui.OllaNodeViewModel
+import com.example.ui.OllaTab
 import com.example.ui.theme.OllaNodeTheme
 
 class MainActivity : ComponentActivity() {
@@ -15,6 +18,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleNavigationIntent(intent)
         setContent {
             OllaNodeTheme {
                 OllaNodeAppRoot(viewModel = viewModel)
@@ -22,9 +26,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNavigationIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         // Re-sync battery optimization status, Wi-Fi IP, and RAM whenever user returns to app.
         viewModel.refreshSystemStatus()
+    }
+
+    private fun handleNavigationIntent(intent: Intent?) {
+        if (intent?.getStringExtra(ModelDownloadForegroundService.EXTRA_OPEN_TAB) == ModelDownloadForegroundService.TAB_MODELS) {
+            viewModel.requestOpenTab(OllaTab.MODELS)
+        }
     }
 }

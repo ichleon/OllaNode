@@ -420,25 +420,42 @@ private fun ActiveDownloadCard(
     progress: DownloadProgress,
     onCancel: () -> Unit
 ) {
+    val percent = if (progress.totalBytes > 0L) (progress.fraction * 100f).toInt().coerceIn(0, 100) else null
+    val etaText = if (progress.totalBytes > 0L && progress.bytesPerSecond > 0L) {
+        val remSec = ((progress.totalBytes - progress.downloadedBytes).coerceAtLeast(0L) / progress.bytesPerSecond)
+        " · noch ${com.example.ui.formatDuration(remSec)}"
+    } else {
+        ""
+    }
+    val sizeText = if (progress.totalBytes > 0L) {
+        "${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}"
+    } else {
+        formatBytes(progress.downloadedBytes)
+    }
+    val speedText = if (progress.bytesPerSecond > 0L) " · ${formatBytes(progress.bytesPerSecond)}/s" else ""
+
     TerminalCard(borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Lade ${progress.tag}",
+                    text = if (percent != null) "Lade ${progress.tag} ($percent%)" else "Lade ${progress.tag}",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.secondary
                 )
                 Text(
-                    text = "${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} · ${formatBytes(progress.bytesPerSecond)}/s",
+                    text = "$sizeText$speedText$etaText",
                     style = MonoStyles.LogLine,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(onClick = onCancel) {
+            IconButton(
+                onClick = onCancel,
+                modifier = Modifier.testTag("cancel_download_${progress.tag.replace(':', '_')}")
+            ) {
                 Icon(Icons.Default.Close, contentDescription = stringResource(R.string.models_cancel))
             }
         }
@@ -455,6 +472,12 @@ private fun ActiveDownloadCard(
                 color = MaterialTheme.colorScheme.primary
             )
         }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = stringResource(R.string.models_download_background_hint),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

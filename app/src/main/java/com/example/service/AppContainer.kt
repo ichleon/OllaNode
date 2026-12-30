@@ -217,4 +217,34 @@ class AppContainer(context: Context) {
             context.startService(intent)
         }
     }
+
+    fun requestStartModelDownload(
+        tag: String,
+        url: String,
+        fileName: String,
+        family: String,
+        parameterSize: String,
+        quantization: String,
+        context: Context = appContext
+    ) {
+        val intent = Intent(context, ModelDownloadForegroundService::class.java).apply {
+            action = ModelDownloadForegroundService.ACTION_START_DOWNLOAD
+            putExtra(ModelDownloadForegroundService.EXTRA_TAG, tag)
+            putExtra(ModelDownloadForegroundService.EXTRA_URL, url)
+            putExtra(ModelDownloadForegroundService.EXTRA_FILE_NAME, fileName)
+            putExtra(ModelDownloadForegroundService.EXTRA_FAMILY, family)
+            putExtra(ModelDownloadForegroundService.EXTRA_PARAM_SIZE, parameterSize)
+            putExtra(ModelDownloadForegroundService.EXTRA_QUANTIZATION, quantization)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun requestCancelModelDownload(tag: String, context: Context = appContext) {
+        downloadManager.cancelDownload(tag, deletePartial = true)
+        val intent = Intent(context, ModelDownloadForegroundService::class.java).apply {
+            action = ModelDownloadForegroundService.ACTION_CANCEL_DOWNLOAD
+            putExtra(ModelDownloadForegroundService.EXTRA_TAG, tag)
+        }
+        runCatching { context.startService(intent) }
+    }
 }
