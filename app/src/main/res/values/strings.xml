@@ -4,8 +4,23 @@
     <!-- Navigation -->
     <string name="nav_server">Server</string>
     <string name="nav_terminal">Terminal</string>
+    <string name="nav_tools">Tools</string>
     <string name="nav_models">Modelle</string>
     <string name="nav_logs">Logs</string>
+
+    <!-- Tools & Artifacts Hub -->
+    <string name="tools_hub_title">Tools &amp; Artefakte</string>
+    <string name="tools_segment_tools">Tools</string>
+    <string name="tools_segment_artifacts">Artefakte (%1$d)</string>
+    <string name="tools_terminal_toggle">Auto-Tools</string>
+    <string name="tools_terminal_toggle_long">Werkzeuge automatisch im Terminal erlauben</string>
+    <string name="artifacts_empty_title">Noch keine Artefakte</string>
+    <string name="artifacts_empty_subtitle">Erstelle Markdown-, Text-, HTML- oder Code-Dateien im Code-Creator oder lass ein Modell sie im Terminal speichern.</string>
+    <string name="artifacts_create_first">Erstes Artefakt erstellen</string>
+    <string name="md_save_as_artifact">Als Artefakt speichern</string>
+    <string name="md_run_in_sandbox">Im Code-Runner öffnen</string>
+    <string name="md_toggle_raw">Roh-Text anzeigen</string>
+    <string name="md_toggle_rendered">Formatiert anzeigen</string>
 
     <!-- Notification -->
     <string name="notif_channel_name">OllaNode Server</string>
@@ -75,6 +90,21 @@
     <string name="terminal_read_aloud">Vorlesen</string>
     <string name="terminal_read_stop">Vorlesen stoppen</string>
     <string name="terminal_auto_speak">Antworten automatisch vorlesen</string>
+    <string name="terminal_loop_retrying">Wiederholungsschleife erkannt — neuer Versuch (%1$d/%2$d)…</string>
+    <string name="terminal_loop_failed_title">Wiederholungsschleife 3× erkannt</string>
+    <string name="terminal_loop_failed_body">Die Ausgabe wurde verworfen, damit das Modell nicht feststeckt. Passe den Prompt an und sende ihn erneut.</string>
+    <string name="terminal_loop_edit_resend">Prompt ändern &amp; erneut senden</string>
+    <string name="terminal_gemini_on">Gemini · AN</string>
+    <string name="terminal_gemini_off">Gemini · AUS</string>
+    <string name="terminal_gemini_toggle_desc">Gemini Cloud-API parallel zur lokalen GGUF-Ausgabe aktivieren oder deaktivieren</string>
+    <string name="terminal_gemini_mode_dual">API + Lokal</string>
+    <string name="terminal_gemini_mode_cloud_only">Nur Gemini</string>
+    <string name="terminal_gemini_mode_local_only">Nur lokal</string>
+    <string name="terminal_gemini_params_title">Gemini (Cloud-API) parallel aktivieren</string>
+    <string name="terminal_gemini_params_desc">Aktiv: Prompts gehen an Gemini (API) und lokal an GGUF. Deaktiviert: nur lokales GGUF-Modell.</string>
+    <string name="terminal_gemini_streaming">Generiere über Gemini…</string>
+    <string name="terminal_gemini_no_local_hint">Hinweis: Kein lokales GGUF-Modell geladen — der Prompt wird aktuell nur an Gemini gesendet.</string>
+    <string name="terminal_gemini_cloud_badge">Cloud · Gemini</string>
 
     <!-- Voice Mode & Settings -->
     <string name="voice_title">Lokaler Sprachmodus</string>

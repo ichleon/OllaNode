@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Router
@@ -76,6 +78,8 @@ import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.screens.ServerScreen
 import com.example.ui.screens.TerminalScreen
+import com.example.ui.screens.ToolsHubScreen
+import com.example.ui.screens.ToolsHubSection
 
 enum class OllaTab(
     val labelRes: Int,
@@ -85,6 +89,7 @@ enum class OllaTab(
 ) {
     SERVER(R.string.nav_server, Icons.Filled.Router, Icons.Outlined.Router, "nav_server"),
     TERMINAL(R.string.nav_terminal, Icons.Filled.Terminal, Icons.Outlined.Terminal, "nav_terminal"),
+    TOOLS(R.string.nav_tools, Icons.Filled.Build, Icons.Outlined.Build, "nav_tools"),
     MODELS(R.string.nav_models, Icons.Filled.Memory, Icons.Outlined.Memory, "nav_models"),
     LOGS(R.string.nav_logs, Icons.Filled.ReceiptLong, Icons.Outlined.ReceiptLong, "nav_logs")
 }
@@ -106,8 +111,18 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
     val entries by viewModel.terminalEntries.collectAsStateWithLifecycle()
     val streamingText by viewModel.streamingText.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
+    val isTerminalActive by viewModel.isTerminalActive.collectAsStateWithLifecycle()
+    val streamingGeminiText by viewModel.streamingGeminiText.collectAsStateWithLifecycle()
+    val isGeminiActive by viewModel.isGeminiActive.collectAsStateWithLifecycle()
+    val activeGeminiModelName by viewModel.activeGeminiModelName.collectAsStateWithLifecycle()
+    val retryStatus by viewModel.retryStatus.collectAsStateWithLifecycle()
+    val repetitionFailure by viewModel.repetitionFailure.collectAsStateWithLifecycle()
     val snippets by viewModel.snippets.collectAsStateWithLifecycle()
     val logs by viewModel.requestLogs.collectAsStateWithLifecycle()
+    val artifacts by viewModel.artifacts.collectAsStateWithLifecycle()
+    val pendingSandboxCode by viewModel.pendingSandboxCode.collectAsStateWithLifecycle()
+    val pendingTerminalDraft by viewModel.pendingTerminalDraft.collectAsStateWithLifecycle()
+    val requestedToolsSection by viewModel.requestedToolsSection.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val lastVoiceReply by viewModel.lastVoiceReply.collectAsStateWithLifecycle()
     val requestedTab by viewModel.requestedTab.collectAsStateWithLifecycle()
@@ -407,7 +422,15 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                         OllaTab.TERMINAL -> TerminalScreen(
                             entries = entries,
                             streamingText = streamingText,
-                            isGenerating = isGenerating,
+                            streamingGeminiText = streamingGeminiText,
+                            isGenerating = isGenerating || isTerminalActive || isGeminiActive,
+                            isLocalGenerating = isGenerating || isTerminalActive,
+                            isGeminiGenerating = isGeminiActive,
+                            activeGeminiModelName = activeGeminiModelName,
+                            retryStatus = retryStatus,
+                            repetitionFailurePrompt = repetitionFailure?.prompt,
+                            pendingDraft = pendingTerminalDraft,
+                            onConsumePendingDraft = viewModel::consumePendingTerminalDraft,
                             loadedModel = loadedModel,
                             settings = settings,
                             snippets = snippets,
@@ -415,8 +438,14 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                             dictationEvents = viewModel.dictationTextEvents,
                             onSendInput = { viewModel.sendTerminalInput(it) },
                             onStopGeneration = viewModel::stopGeneration,
+                            onEditRetryPrompt = viewModel::clearRepetitionFailure,
                             onSaveParams = viewModel::updateInferenceParams,
                             onAutoSpeakChanged = viewModel::setVoiceSpeakTerminalReplies,
+                            onToolsEnabledChanged = viewModel::setToolsEnabledInTerminal,
+                            onGeminiEnabledChanged = viewModel::setGeminiEnabled,
+                            onSaveCodeAsArtifact = viewModel::saveCodeBlockAsArtifact,
+                            onRunCodeInSandbox = viewModel::openCodeInSandbox,
+                            onOpenArtifacts = viewModel::openArtifactsTab,
                             onOpenVoiceMode = {
                                 val granted = hasMicPermission()
                                 viewModel.openVoiceOverlay(granted)
@@ -446,6 +475,32 @@ fun OllaNodeAppRoot(viewModel: OllaNodeViewModel) {
                             onOpenModels = { currentTab = OllaTab.MODELS },
                             onToast = viewModel::emitToast
                         )
+
+                        OllaTab.TOOLS -> {
+                            val initSec = requestedToolsSection ?: ToolsHubSection.TOOLS
+                            LaunchedEffect(requestedToolsSection) {
+                                if (requestedToolsSection != null) {
+                                    viewModel.consumeRequestedToolsSection()
+                                }
+                            }
+                            ToolsHubScreen(
+                                artifacts = artifacts,
+                                toolsEnabledInTerminal = settings.toolsEnabledInTerminal,
+                                initialSection = initSec,
+                                pendingSandboxCode = pendingSandboxCode,
+                                onConsumePendingSandboxCode = viewModel::consumePendingSandboxCode,
+                                onToolsEnabledChanged = viewModel::setToolsEnabledInTerminal,
+                                onSearchWeb = viewModel::searchWeb,
+                                onScrapeUrl = viewModel::scrapeUrl,
+                                onSaveArtifact = viewModel::saveArtifact,
+                                onUpdateArtifact = viewModel::updateArtifact,
+                                onReadArtifact = viewModel::readArtifact,
+                                onDeleteArtifact = viewModel::deleteArtifact,
+                                onShareArtifact = viewModel::shareArtifact,
+                                onInsertIntoTerminal = viewModel::insertTextIntoTerminal,
+                                onToast = viewModel::emitToast
+                            )
+                        }
 
                         OllaTab.MODELS -> {
                             val memorySnapshot = remember(runtime.ramUsedMb, runtime.ramTotalMb, models) {

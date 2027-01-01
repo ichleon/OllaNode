@@ -62,3 +62,20 @@ data class RequestLogEntity(
     val errorMessage: String = "",
     val requestPreview: String = ""
 )
+
+@Entity(
+    tableName = "artifacts",
+    indices = [Index(value = ["fileName"]), Index(value = ["updatedAt"])]
+)
+data class ArtifactEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val fileName: String,
+    val mimeType: String,
+    val extension: String,
+    val sizeBytes: Long,
+    val sourceTool: String = "manual",
+    val storagePath: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+

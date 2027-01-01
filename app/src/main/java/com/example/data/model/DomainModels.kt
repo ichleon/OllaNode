@@ -22,7 +22,9 @@ data class ServerSettings(
     val voiceSpeechPitch: Float = 1.0f,
     val voicePreferOfflineStt: Boolean = true,
     val voiceAutoListen: Boolean = true,
-    val voiceSpeakTerminalReplies: Boolean = false
+    val voiceSpeakTerminalReplies: Boolean = false,
+    val toolsEnabledInTerminal: Boolean = true,
+    val geminiEnabled: Boolean = false
 ) {
     val bindAddress: String
         get() = when {

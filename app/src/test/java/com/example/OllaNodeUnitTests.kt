@@ -312,4 +312,192 @@ class OllaNodeUnitTests {
         )
         assertEquals(2, completionJson.getJSONObject("usage").getInt("completion_tokens"))
     }
+
+    @Test
+    fun repetitionLoopDetectorCatchesLoopsAndIgnoresNormalText() {
+        val phraseLoop = "Das ist ein kurzer Test. Das ist ein kurzer Test. Das ist ein kurzer Test."
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(phraseLoop) != null)
+
+        val lineLoop = "Erste Antwortzeile hier\nErste Antwortzeile hier\nErste Antwortzeile hier"
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(lineLoop) != null)
+
+        val singleWordLoop = "Ich denke weiter und und und und und und und und"
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(singleWordLoop) != null)
+
+        val shortLoop = "Ergebnis: ja ok ja ok ja ok ja ok "
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(shortLoop) != null)
+
+        val normalGerman = "Hier ist eine klare Zusammenfassung des Themas. Zuerst betrachten wir die Grundlagen, danach schauen wir uns praktische Beispiele an und ziehen schließlich ein Fazit."
+        assertEquals(null, com.example.engine.RepetitionLoopDetector.detect(normalGerman))
+
+        val markdownBorder = "Abschnitt eins\n------------------------------------------------"
+        assertEquals(null, com.example.engine.RepetitionLoopDetector.detect(markdownBorder))
+
+        val shortGreeting = "Hallo Welt!"
+        assertEquals(null, com.example.engine.RepetitionLoopDetector.detect(shortGreeting))
+
+        // Exact large-paragraph loop cases reported with smollm2:135m
+        val longPara = "Diese konstruktive \"KI-Assistance\" wird mit denen die konstruktive \"KI-Assistance\" aufgeordnet und zur Veröffentlichung über die \"KI-Assistance\" und \"kompletedien\" für die konstruktive \"KI-Assistance\" zu finden."
+        val backToBackLarge = "$longPara\n\n$longPara"
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(backToBackLarge) != null)
+
+        val interruptedLarge = "$longPara\n\nDas ist es ein guter \"KI-Assistance\" und \"KI-Assistance\".\n\n$longPara"
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(interruptedLarge) != null)
+
+        val midWordTruncatedLarge = "$longPara\n\nDas ist es ein guter \"KI-Assistance\" und \"KI-Assistance\".\n\nDiese konstruktive \"KI-Assistance\" wird mit denen die konstruktive \"KI-Assistance\" aufgeordnet und zur Veröffentlichung über die \"k"
+        assertTrue(com.example.engine.RepetitionLoopDetector.detect(midWordTruncatedLarge) != null)
+
+        // Ensure multi-paragraph normal German response does not false-positive
+        val normalMultiPara = """
+            Die lokale Ausführung von Sprachmodellen auf Smartphones bietet klare Vorteile beim Datenschutz, weil alle Prompts und Antworten direkt auf dem Gerät bleiben.
+
+            Besonders kleine quantisierte Modelle wie Qwen oder SmolLM2 lassen sich auch auf Mittelklasse-Geräten flüssig betreiben, wenn genügend Arbeitsspeicher frei ist.
+
+            Für bessere Ergebnisse helfen präzise Anweisungen, eine moderate Temperature und das Vermeiden von unklaren oder zu breiten Fragestellungen.
+        """.trimIndent()
+        assertEquals(null, com.example.engine.RepetitionLoopDetector.detect(normalMultiPara))
+    }
+
+    @Test
+    fun utilityToolsCalculatorJsonAndRegexWork() {
+        val calc1 = com.example.tools.UtilityTools.calculate("(12,5 + 7,5) * 3 - sqrt(16)").getOrThrow()
+        assertEquals("56", calc1.formatted)
+        val calc2 = com.example.tools.UtilityTools.calculate("200 * 15%").getOrThrow()
+        assertEquals("30", calc2.formatted)
+        val calcErr = com.example.tools.UtilityTools.calculate("10 / 0")
+        assertTrue(calcErr.isFailure)
+
+        val formatted = com.example.tools.UtilityTools.formatJson("""{"a":1,"b":[2,3]}""", minify = false).getOrThrow()
+        assertTrue(formatted.valid)
+        assertEquals("Object", formatted.typeLabel)
+        assertEquals(2, formatted.elementCount)
+        assertTrue(formatted.formatted.contains("\n"))
+        assertTrue(com.example.tools.UtilityTools.formatJson("{broken").isFailure)
+
+        val regexOut = com.example.tools.UtilityTools.testRegex(
+            pattern = """([a-z]+)@([a-z]+\.[a-z]+)""",
+            text = "Mail: test@example.de und info@ollanode.org",
+            ignoreCase = true
+        ).getOrThrow()
+        assertEquals(2, regexOut.matchCount)
+        assertEquals(listOf("test", "example.de"), regexOut.matches[0].groups)
+        assertTrue(com.example.tools.UtilityTools.testRegex("[unclosed", "abc").isFailure)
+    }
+
+    @Test
+    fun webToolsParseDuckDuckGoAndExtractReadableText() {
+        val ddgHtml = """
+            <div class="result">
+              <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fkotlinlang.org%2Fdocs%2F">Kotlin &amp; Compose</a>
+              <a class="result__snippet">Offizielle <b>Dokumentation</b> f&uuml;r Kotlin.</a>
+            </div>
+        """.trimIndent()
+        val results = com.example.tools.WebTools.parseDuckDuckGoHtml(ddgHtml, 5)
+        assertEquals(1, results.size)
+        assertEquals("https://kotlinlang.org/docs/", results[0].url)
+        assertEquals("Kotlin & Compose", results[0].title)
+        assertTrue(results[0].snippet.contains("Dokumentation"))
+
+        val pageHtml = """
+            <html>
+              <head><title>Beispiel &ndash; Seite</title><meta name="description" content="Kurze Info"><style>body{color:red}</style></head>
+              <body>
+                <nav>Menü Link</nav>
+                <article><h1>Hallo Welt</h1><p>Erster Absatz mit &quot;Zitat&quot;.</p></article>
+                <script>alert('xss')</script>
+                <footer>Copyright</footer>
+              </body>
+            </html>
+        """.trimIndent()
+        val scraped = com.example.tools.WebTools.extractReadableTextFromHtml("https://example.com", pageHtml)
+        assertEquals("Beispiel – Seite", scraped.title)
+        assertEquals("Kurze Info", scraped.description)
+        assertTrue(scraped.textContent.contains("Hallo Welt"))
+        assertTrue(scraped.textContent.contains("\"Zitat\""))
+        assertTrue(!scraped.textContent.contains("alert("))
+        assertTrue(!scraped.textContent.contains("Menü Link"))
+        assertTrue(!scraped.textContent.contains("Copyright"))
+    }
+
+    @Test
+    fun toolCallParserAndArtifactSanitizerWork() {
+        val allowed = setOf("web_search", "create_artifact", "calculate")
+        val xmlOutput = """Ich schaue nach. <tool_call>{"name":"web_search","arguments":{"query":"Kotlin"}}</tool_call>"""
+        val call1 = com.example.tools.ToolCallParser.parseFirstToolCall(xmlOutput, allowed)
+        assertTrue(call1 != null)
+        assertEquals("web_search", call1?.name)
+        assertEquals("Kotlin", call1?.arguments?.getString("query"))
+        assertEquals("Ich schaue nach.", com.example.tools.ToolCallParser.stripToolCallMarkup(xmlOutput))
+
+        val fenced = "```json\n{\"name\":\"calculate\",\"arguments\":{\"expression\":\"2+2\"}}\n```"
+        val call2 = com.example.tools.ToolCallParser.parseFirstToolCall(fenced, allowed)
+        assertEquals("calculate", call2?.name)
+
+        val unknown = """<tool_call>{"name":"delete_system","arguments":{}}</tool_call>"""
+        assertEquals(null, com.example.tools.ToolCallParser.parseFirstToolCall(unknown, allowed))
+
+        val safe = com.example.data.local.ArtifactStorage.sanitizeFileName("../../evil/path:name?.md")
+        assertTrue(!safe.contains(".."))
+        assertTrue(!safe.contains("/"))
+        assertTrue(safe.endsWith(".md"))
+        assertEquals("text/markdown", com.example.data.local.ArtifactStorage.mimeTypeForExtension("md"))
+        assertTrue(com.example.data.local.ArtifactStorage.isRunnableWebExtension("html"))
+        assertEquals(false, com.example.data.local.ArtifactStorage.isRunnableWebExtension("md"))
+    }
+
+    @Test
+    fun markdownParserHandlesBlocksAndStreamingUnclosedFences() {
+        val md = """
+            # Titel
+            Hallo **Welt** mit `code`.
+
+            - Punkt A
+            - Punkt B
+
+            1. Eins
+            2. Zwei
+
+            > Ein Zitat
+
+            ---
+
+            | Name | Wert |
+            | --- | --- |
+            | A | 1 |
+
+            ```kotlin
+            val x = 42
+        """.trimIndent()
+
+        val blocks = com.example.ui.components.MarkdownParser.parseBlocks(md)
+        assertTrue(blocks[0] is com.example.ui.components.MarkdownBlock.Heading)
+        assertEquals(1, (blocks[0] as com.example.ui.components.MarkdownBlock.Heading).level)
+        assertTrue(blocks[1] is com.example.ui.components.MarkdownBlock.Paragraph)
+        assertTrue(blocks[2] is com.example.ui.components.MarkdownBlock.BulletList)
+        assertTrue(blocks[3] is com.example.ui.components.MarkdownBlock.OrderedList)
+        assertTrue(blocks[4] is com.example.ui.components.MarkdownBlock.Quote)
+        assertTrue(blocks[5] is com.example.ui.components.MarkdownBlock.Divider)
+        assertTrue(blocks[6] is com.example.ui.components.MarkdownBlock.Table)
+        val codeBlock = blocks[7] as com.example.ui.components.MarkdownBlock.CodeBlock
+        assertEquals("kotlin", codeBlock.language)
+        assertEquals(false, codeBlock.isClosed)
+        assertEquals("val x = 42", codeBlock.code)
+    }
+
+    @Test
+    fun geminiFailoverClassificationAndDefaultSettingWork() {
+        assertEquals(false, com.example.data.model.ServerSettings().geminiEnabled)
+        assertTrue(com.example.engine.GeminiInferenceClient.isTransientServerMessage("HTTP 429 Too Many Requests"))
+        assertTrue(com.example.engine.GeminiInferenceClient.isTransientServerMessage("503 Service Unavailable"))
+        assertTrue(com.example.engine.GeminiInferenceClient.isTransientServerMessage("504 Deadline Exceeded"))
+        assertTrue(com.example.engine.GeminiInferenceClient.isTransientServerMessage("Model overloaded due to high demand"))
+        assertTrue(com.example.engine.GeminiInferenceClient.isTransientServerMessage("RESOURCE_EXHAUSTED quota"))
+        assertEquals(false, com.example.engine.GeminiInferenceClient.isTransientServerMessage("HTTP 400 Invalid argument"))
+        assertEquals(false, com.example.engine.GeminiInferenceClient.isTransientServerMessage("HTTP 401 Unauthorized"))
+        assertEquals(false, com.example.engine.GeminiInferenceClient.isTransientServerMessage("HTTP 403 Forbidden"))
+        assertEquals(false, com.example.engine.GeminiInferenceClient.isTransientServerMessage("App Check token invalid (503)"))
+        assertEquals(false, com.example.engine.GeminiInferenceClient.isTransientServerMessage(null))
+    }
 }
+
+

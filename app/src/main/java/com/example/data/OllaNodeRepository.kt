@@ -1,5 +1,8 @@
 package com.example.data
 
+import com.example.data.local.ArtifactDao
+import com.example.data.local.ArtifactEntity
+import com.example.data.local.ArtifactStorage
 import com.example.data.local.LocalModelDao
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.PromptSnippetDao
@@ -8,13 +11,17 @@ import com.example.data.local.RequestLogDao
 import com.example.data.local.RequestLogEntity
 import com.example.data.local.TerminalDao
 import com.example.data.local.TerminalEntryEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 class OllaNodeRepository(
     private val modelDao: LocalModelDao,
     private val terminalDao: TerminalDao,
     private val snippetDao: PromptSnippetDao,
-    private val logDao: RequestLogDao
+    private val logDao: RequestLogDao,
+    private val artifactDao: ArtifactDao? = null,
+    private val artifactStorage: ArtifactStorage? = null
 ) {
     // Models
     val models: Flow<List<LocalModelEntity>> = modelDao.observeAll()
@@ -81,4 +88,95 @@ class OllaNodeRepository(
     }
 
     suspend fun clearLogs() = logDao.clearAll()
+
+    // Artifacts
+    fun observeArtifacts(): Flow<List<ArtifactEntity>> =
+        artifactDao?.observeAll() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+
+    suspend fun getAllArtifacts(): List<ArtifactEntity> = artifactDao?.getAll().orEmpty()
+
+    suspend fun getArtifactById(id: Long): ArtifactEntity? = artifactDao?.getById(id)
+
+    suspend fun getArtifactByName(fileName: String): ArtifactEntity? {
+        val safe = ArtifactStorage.sanitizeFileName(fileName)
+        return artifactDao?.getByFileName(safe) ?: artifactDao?.getByFileName(fileName.trim())
+    }
+
+    suspend fun saveArtifact(
+        fileName: String,
+        content: String,
+        sourceTool: String = "manual"
+    ): ArtifactEntity = withContext(Dispatchers.IO) {
+        val dao = requireNotNull(artifactDao) { "ArtifactDao nicht initialisiert" }
+        val storage = requireNotNull(artifactStorage) { "ArtifactStorage nicht initialisiert" }
+        val stored = storage.writeArtifactFile(fileName, content)
+        val now = System.currentTimeMillis()
+        val existing = dao.getByFileName(stored.fileName)
+        if (existing != null) {
+            val updated = existing.copy(
+                mimeType = stored.mimeType,
+                extension = stored.extension,
+                sizeBytes = stored.sizeBytes,
+                sourceTool = sourceTool,
+                storagePath = stored.storagePath,
+                updatedAt = now
+            )
+            dao.update(updated)
+            updated
+        } else {
+            val entity = ArtifactEntity(
+                fileName = stored.fileName,
+                mimeType = stored.mimeType,
+                extension = stored.extension,
+                sizeBytes = stored.sizeBytes,
+                sourceTool = sourceTool,
+                storagePath = stored.storagePath,
+                createdAt = now,
+                updatedAt = now
+            )
+            val id = dao.insert(entity)
+            entity.copy(id = id)
+        }
+    }
+
+    suspend fun updateArtifactContent(id: Long, newFileName: String, newContent: String): ArtifactEntity? =
+        withContext(Dispatchers.IO) {
+            val dao = artifactDao ?: return@withContext null
+            val storage = artifactStorage ?: return@withContext null
+            val existing = dao.getById(id) ?: return@withContext null
+            val safeNew = ArtifactStorage.sanitizeFileName(newFileName)
+            val updated = if (safeNew.equals(existing.fileName, ignoreCase = false)) {
+                val bytes = storage.writeAtPath(existing.storagePath, newContent)
+                existing.copy(sizeBytes = bytes, updatedAt = System.currentTimeMillis())
+            } else {
+                val stored = storage.writeArtifactFile(safeNew, newContent)
+                if (stored.storagePath != existing.storagePath) {
+                    storage.deleteFile(existing.storagePath)
+                }
+                existing.copy(
+                    fileName = stored.fileName,
+                    mimeType = stored.mimeType,
+                    extension = stored.extension,
+                    sizeBytes = stored.sizeBytes,
+                    storagePath = stored.storagePath,
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+            dao.update(updated)
+            updated
+        }
+
+    suspend fun readArtifactContent(artifact: ArtifactEntity): String = withContext(Dispatchers.IO) {
+        artifactStorage?.readContent(artifact.storagePath).orEmpty()
+    }
+
+    suspend fun deleteArtifact(id: Long): Boolean = withContext(Dispatchers.IO) {
+        val dao = artifactDao ?: return@withContext false
+        val storage = artifactStorage ?: return@withContext false
+        val existing = dao.getById(id) ?: return@withContext false
+        storage.deleteFile(existing.storagePath)
+        dao.deleteById(id)
+        true
+    }
 }
+

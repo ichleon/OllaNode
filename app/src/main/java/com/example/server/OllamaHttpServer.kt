@@ -10,6 +10,10 @@ import com.example.data.model.GenerationParams
 import com.example.data.model.ServerRuntimeState
 import com.example.engine.LocalInferenceEngine
 import com.example.engine.ModelDownloadManager
+import com.example.tools.ToolCallParser
+import com.example.tools.ToolCallRequest
+import com.example.tools.ToolRegistry
+import com.example.tools.ToolSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +43,7 @@ class OllamaHttpServer(
     private val settingsStore: ServerSettingsStore,
     private val engine: LocalInferenceEngine,
     private val downloadManager: ModelDownloadManager,
+    private val toolRegistry: ToolRegistry? = null,
     private val runtimeStateProvider: () -> ServerRuntimeState,
     private val onStatsChanged: (activeRequests: Int, totalRequests: Long) -> Unit,
     private val onModelStateChanged: suspend () -> Unit,
@@ -381,12 +386,21 @@ class OllamaHttpServer(
                         } else {
                             val activeModelName = engine.loadedModel.value?.name ?: modelName
                             val (formattedPrompt, sysOverride) = formatChatMessages(messages)
-                            val params = mergeOptions(json.optJSONObject("options"), sysOverride)
+                            val useTools = json.optBoolean("use_tools", false) && toolRegistry != null
+                            val finalSys = if (useTools) {
+                                listOf(sysOverride, ToolCallParser.buildSystemPromptAddon(toolRegistry!!.definitions))
+                                    .filter { it.isNotBlank() }
+                                    .joinToString("\n")
+                            } else sysOverride
+                            val params = mergeOptions(json.optJSONObject("options"), finalSys)
+                            val resolvedPrompt = if (useTools) {
+                                resolvePromptWithOptionalTools(formattedPrompt, params)
+                            } else formattedPrompt
                             statusCode = 200
                             tokensOut = handleChatStream(
                                 output = output,
                                 modelName = activeModelName,
-                                prompt = formattedPrompt,
+                                prompt = resolvedPrompt,
                                 params = params,
                                 stream = stream,
                                 cors = cors
@@ -574,13 +588,22 @@ class OllamaHttpServer(
                         } else {
                             val activeModelName = engine.loadedModel.value?.name ?: modelName
                             val (formattedPrompt, sysOverride) = OpenAiCompatFormatter.parseChatMessages(messages)
-                            val baseParams = mergeOptions(json.optJSONObject("options"), sysOverride)
+                            val useTools = json.optBoolean("use_tools", false) && toolRegistry != null
+                            val finalSys = if (useTools) {
+                                listOf(sysOverride, ToolCallParser.buildSystemPromptAddon(toolRegistry!!.definitions))
+                                    .filter { it.isNotBlank() }
+                                    .joinToString("\n")
+                            } else sysOverride
+                            val baseParams = mergeOptions(json.optJSONObject("options"), finalSys)
                             val params = OpenAiCompatFormatter.mergeOpenAiParams(baseParams, json)
+                            val resolvedPrompt = if (useTools) {
+                                resolvePromptWithOptionalTools(formattedPrompt, params)
+                            } else formattedPrompt
                             statusCode = 200
                             tokensOut = handleOpenAiChatCompletions(
                                 output = output,
                                 modelName = activeModelName,
-                                prompt = formattedPrompt,
+                                prompt = resolvedPrompt,
                                 params = params,
                                 stream = stream,
                                 cors = cors
@@ -612,13 +635,22 @@ class OllamaHttpServer(
                         } else {
                             val activeModelName = engine.loadedModel.value?.name ?: modelName
                             val (formattedPrompt, sysOverride) = OpenAiCompatFormatter.parseResponsesInput(json)
-                            val baseParams = mergeOptions(json.optJSONObject("options"), sysOverride)
+                            val useTools = json.optBoolean("use_tools", false) && toolRegistry != null
+                            val finalSys = if (useTools) {
+                                listOf(sysOverride, ToolCallParser.buildSystemPromptAddon(toolRegistry!!.definitions))
+                                    .filter { it.isNotBlank() }
+                                    .joinToString("\n")
+                            } else sysOverride
+                            val baseParams = mergeOptions(json.optJSONObject("options"), finalSys)
                             val params = OpenAiCompatFormatter.mergeOpenAiParams(baseParams, json)
+                            val resolvedPrompt = if (useTools) {
+                                resolvePromptWithOptionalTools(formattedPrompt, params)
+                            } else formattedPrompt
                             statusCode = 200
                             tokensOut = handleOpenAiResponses(
                                 output = output,
                                 modelName = activeModelName,
-                                prompt = formattedPrompt,
+                                prompt = resolvedPrompt,
                                 params = params,
                                 stream = stream,
                                 cors = cors
@@ -693,6 +725,143 @@ class OllamaHttpServer(
                         }
                     }
 
+                    // --- Tools & Artifacts HTTP API ---
+                    method == "GET" && cleanPath in setOf("/api/tools", "/v1/tools") -> {
+                        val reg = toolRegistry
+                        if (reg == null) {
+                            statusCode = 503
+                            errorMsg = "ToolRegistry nicht verfügbar"
+                            writeJson(output, 503, "Service Unavailable", errorJson(errorMsg), cors)
+                        } else {
+                            statusCode = 200
+                            writeJson(
+                                output,
+                                200,
+                                "OK",
+                                JSONObject().put("tools", reg.definitionsJsonArray()).toString(),
+                                cors
+                            )
+                        }
+                    }
+
+                    method == "POST" && cleanPath in setOf("/api/tools/run", "/v1/tools/run") -> {
+                        val reg = toolRegistry
+                        if (reg == null) {
+                            statusCode = 503
+                            errorMsg = "ToolRegistry nicht verfügbar"
+                            writeJson(output, 503, "Service Unavailable", errorJson(errorMsg), cors)
+                        } else {
+                            val json = parseJsonObject(req.body)
+                            val toolName = json.optString("name").ifBlank { json.optString("tool") }.trim()
+                            val args = json.optJSONObject("arguments")
+                                ?: json.optJSONObject("args")
+                                ?: JSONObject()
+                            if (toolName.isBlank()) {
+                                statusCode = 400
+                                errorMsg = "Feld 'name' (Tool-Name) fehlt"
+                                writeJson(output, 400, "Bad Request", errorJson(errorMsg), cors)
+                            } else {
+                                val result = reg.execute(
+                                    ToolCallRequest(
+                                        name = toolName,
+                                        arguments = args,
+                                        source = ToolSource.API
+                                    )
+                                )
+                                statusCode = if (result.success) 200 else 400
+                                if (!result.success) errorMsg = result.summary
+                                writeJson(
+                                    output,
+                                    statusCode,
+                                    if (result.success) "OK" else "Bad Request",
+                                    result.toApiJson().toString(),
+                                    cors
+                                )
+                            }
+                        }
+                    }
+
+                    method == "GET" && cleanPath in setOf("/api/artifacts", "/v1/artifacts") -> {
+                        statusCode = 200
+                        val list = repository.getAllArtifacts()
+                        val arr = JSONArray()
+                        list.forEach { a ->
+                            arr.put(
+                                JSONObject()
+                                    .put("id", a.id)
+                                    .put("file_name", a.fileName)
+                                    .put("extension", a.extension)
+                                    .put("mime_type", a.mimeType)
+                                    .put("size_bytes", a.sizeBytes)
+                                    .put("source_tool", a.sourceTool)
+                                    .put("created_at", a.createdAt)
+                                    .put("updated_at", a.updatedAt)
+                            )
+                        }
+                        writeJson(output, 200, "OK", JSONObject().put("artifacts", arr).toString(), cors)
+                    }
+
+                    method == "POST" && cleanPath in setOf("/api/artifacts", "/v1/artifacts") -> {
+                        val json = parseJsonObject(req.body)
+                        val fileName = json.optString("file_name").ifBlank { json.optString("filename") }.ifBlank { "artefakt.md" }
+                        val content = json.optString("content")
+                        if (content.isEmpty()) {
+                            statusCode = 400
+                            errorMsg = "Feld 'content' darf nicht leer sein"
+                            writeJson(output, 400, "Bad Request", errorJson(errorMsg), cors)
+                        } else {
+                            val saved = repository.saveArtifact(fileName, content, sourceTool = "http_api")
+                            statusCode = 201
+                            val obj = JSONObject()
+                                .put("id", saved.id)
+                                .put("file_name", saved.fileName)
+                                .put("extension", saved.extension)
+                                .put("mime_type", saved.mimeType)
+                                .put("size_bytes", saved.sizeBytes)
+                                .put("source_tool", saved.sourceTool)
+                                .put("created_at", saved.createdAt)
+                                .put("updated_at", saved.updatedAt)
+                            writeJson(output, 201, "Created", obj.toString(), cors)
+                        }
+                    }
+
+                    method == "GET" && (cleanPath.startsWith("/api/artifacts/") || cleanPath.startsWith("/v1/artifacts/")) -> {
+                        val rawId = cleanPath.substringAfter("/artifacts/").toLongOrNull()
+                        val artifact = rawId?.let { repository.getArtifactById(it) }
+                        if (artifact == null) {
+                            statusCode = 404
+                            errorMsg = "Artefakt nicht gefunden"
+                            writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                        } else {
+                            val content = repository.readArtifactContent(artifact)
+                            statusCode = 200
+                            val obj = JSONObject()
+                                .put("id", artifact.id)
+                                .put("file_name", artifact.fileName)
+                                .put("extension", artifact.extension)
+                                .put("mime_type", artifact.mimeType)
+                                .put("size_bytes", artifact.sizeBytes)
+                                .put("source_tool", artifact.sourceTool)
+                                .put("content", content)
+                                .put("created_at", artifact.createdAt)
+                                .put("updated_at", artifact.updatedAt)
+                            writeJson(output, 200, "OK", obj.toString(), cors)
+                        }
+                    }
+
+                    method == "DELETE" && (cleanPath.startsWith("/api/artifacts/") || cleanPath.startsWith("/v1/artifacts/")) -> {
+                        val rawId = cleanPath.substringAfter("/artifacts/").toLongOrNull()
+                        val deleted = rawId?.let { repository.deleteArtifact(it) } ?: false
+                        if (!deleted) {
+                            statusCode = 404
+                            errorMsg = "Artefakt nicht gefunden"
+                            writeJson(output, 404, "Not Found", errorJson(errorMsg), cors)
+                        } else {
+                            statusCode = 200
+                            writeJson(output, 200, "OK", JSONObject().put("status", "deleted").toString(), cors)
+                        }
+                    }
+
                     else -> {
                         statusCode = 404
                         errorMsg = "Endpoint not found: $cleanPath"
@@ -726,6 +895,26 @@ class OllamaHttpServer(
                 }
             }
         }
+    }
+
+    private suspend fun resolvePromptWithOptionalTools(
+        initialPrompt: String,
+        params: GenerationParams
+    ): String {
+        val reg = toolRegistry ?: return initialPrompt
+        var prompt = initialPrompt
+        val allowed = reg.definitions.map { it.name }.toSet()
+        repeat(2) {
+            val sb = StringBuilder()
+            engine.generate(prompt, params).collect { chunk ->
+                if (chunk.text.isNotEmpty()) sb.append(chunk.text)
+            }
+            val call = ToolCallParser.parseFirstToolCall(sb.toString(), allowed, ToolSource.API)
+                ?: return prompt
+            val res = reg.execute(call)
+            prompt = "$prompt\n\n[TOOL_RESULT ${res.toolName}]:\n${res.outputText}\n\nAntworte jetzt präzise auf Deutsch anhand dieses Werkzeug-Ergebnisses."
+        }
+        return prompt
     }
 
     private suspend fun ensureModelLoaded(requestedName: String): Result<Unit> {

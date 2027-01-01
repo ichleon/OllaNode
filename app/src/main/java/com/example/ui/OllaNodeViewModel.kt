@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.OllaNodeApp
+import com.example.data.local.ArtifactEntity
+import com.example.data.local.ArtifactStorage
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.PromptSnippetEntity
 import com.example.data.local.RequestLogEntity
@@ -15,16 +17,29 @@ import com.example.data.model.DownloadProgress
 import com.example.data.model.ServerRuntimeState
 import com.example.data.model.ServerSettings
 import com.example.data.model.ServerStatus
+import com.example.R
 import com.example.engine.AndroidVoiceEngine
 import com.example.engine.DownloadEvent
+import com.example.engine.GeminiInferenceClient
+import com.example.engine.GeminiStreamEvent
 import com.example.engine.ModelDownloadManager
 import com.example.engine.ParsedSlashCommand
+import com.example.engine.RepetitionLoopDetector
+import com.example.engine.RepetitionMatch
 import com.example.engine.SlashCommandParser
 import com.example.engine.VoiceCaptureMode
 import com.example.engine.VoicePhase
 import com.example.engine.VoiceUiState
+import com.example.tools.ToolCallParser
+import com.example.tools.ToolSource
+import com.example.tools.WebScrapeResult
+import com.example.tools.WebSearchResult
+import com.example.ui.screens.ToolsHubSection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,6 +49,12 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+data class RepetitionFailureState(
+    val prompt: String,
+    val stopsCount: Int,
+    val reason: String
+)
 
 class OllaNodeViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as OllaNodeApp
@@ -65,8 +86,32 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     val requestLogs: StateFlow<List<RequestLogEntity>> = repository.observeLogs(300)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val artifacts: StateFlow<List<ArtifactEntity>> = repository.observeArtifacts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val toolRegistry = container.toolRegistry
+    private val geminiClient by lazy { GeminiInferenceClient() }
+
     private val _streamingText = MutableStateFlow("")
     val streamingText: StateFlow<String> = _streamingText.asStateFlow()
+
+    private val _isTerminalActive = MutableStateFlow(false)
+    val isTerminalActive: StateFlow<Boolean> = _isTerminalActive.asStateFlow()
+
+    private val _streamingGeminiText = MutableStateFlow("")
+    val streamingGeminiText: StateFlow<String> = _streamingGeminiText.asStateFlow()
+
+    private val _isGeminiActive = MutableStateFlow(false)
+    val isGeminiActive: StateFlow<Boolean> = _isGeminiActive.asStateFlow()
+
+    private val _activeGeminiModelName = MutableStateFlow(GeminiInferenceClient.PRIMARY_MODEL_NAME)
+    val activeGeminiModelName: StateFlow<String> = _activeGeminiModelName.asStateFlow()
+
+    private val _retryStatus = MutableStateFlow<String?>(null)
+    val retryStatus: StateFlow<String?> = _retryStatus.asStateFlow()
+
+    private val _repetitionFailure = MutableStateFlow<RepetitionFailureState?>(null)
+    val repetitionFailure: StateFlow<RepetitionFailureState?> = _repetitionFailure.asStateFlow()
 
     private val _loadingModelId = MutableStateFlow<Long?>(null)
     val loadingModelId: StateFlow<Long?> = _loadingModelId.asStateFlow()
@@ -86,9 +131,21 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
     private val _requestedTab = MutableStateFlow<OllaTab?>(null)
     val requestedTab: StateFlow<OllaTab?> = _requestedTab.asStateFlow()
 
+    private val _pendingSandboxCode = MutableStateFlow<String?>(null)
+    val pendingSandboxCode: StateFlow<String?> = _pendingSandboxCode.asStateFlow()
+
+    private val _pendingTerminalDraft = MutableStateFlow<String?>(null)
+    val pendingTerminalDraft: StateFlow<String?> = _pendingTerminalDraft.asStateFlow()
+
+    private val _requestedToolsSection = MutableStateFlow<ToolsHubSection?>(null)
+    val requestedToolsSection: StateFlow<ToolsHubSection?> = _requestedToolsSection.asStateFlow()
+
     private var activeGenJob: Job? = null
+    private var activeGeminiJob: Job? = null
     private var autoListenJob: Job? = null
     private var autoListenSuppressed = false
+    @Volatile
+    private var userStoppedGeneration = false
 
     init {
         voiceEngine.refreshAvailability(settingsStore.current)
@@ -112,6 +169,87 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
 
     fun consumeRequestedTab() {
         _requestedTab.value = null
+    }
+
+    fun consumePendingSandboxCode() {
+        _pendingSandboxCode.value = null
+    }
+
+    fun consumePendingTerminalDraft() {
+        _pendingTerminalDraft.value = null
+    }
+
+    fun consumeRequestedToolsSection() {
+        _requestedToolsSection.value = null
+    }
+
+    fun setToolsEnabledInTerminal(enabled: Boolean) {
+        settingsStore.update { it.copy(toolsEnabledInTerminal = enabled) }
+        emitToast(if (enabled) "Auto-Tools im Terminal aktiviert" else "Auto-Tools im Terminal deaktiviert")
+    }
+
+    fun setGeminiEnabled(enabled: Boolean) {
+        settingsStore.update { it.copy(geminiEnabled = enabled) }
+        emitToast(
+            if (enabled) "Gemini aktiviert (Prompts gehen an Gemini API + lokal)"
+            else "Gemini deaktiviert (nur lokales GGUF-Modell)"
+        )
+    }
+
+    suspend fun searchWeb(query: String): Result<List<WebSearchResult>> =
+        toolRegistry.webTools.searchWeb(query)
+
+    suspend fun scrapeUrl(url: String): Result<WebScrapeResult> =
+        toolRegistry.webTools.scrapeUrl(url, blockPrivateHosts = false)
+
+    suspend fun saveArtifact(fileName: String, content: String, sourceTool: String): Result<ArtifactEntity> =
+        runCatching { repository.saveArtifact(fileName, content, sourceTool) }
+
+    suspend fun updateArtifact(id: Long, fileName: String, content: String): Result<ArtifactEntity?> =
+        runCatching { repository.updateArtifactContent(id, fileName, content) }
+
+    suspend fun readArtifact(artifact: ArtifactEntity): String =
+        repository.readArtifactContent(artifact)
+
+    fun deleteArtifact(id: Long) {
+        viewModelScope.launch {
+            val ok = repository.deleteArtifact(id)
+            emitToast(if (ok) "Artefakt gelöscht" else "Konnte Artefakt nicht löschen")
+        }
+    }
+
+    fun shareArtifact(artifact: ArtifactEntity) {
+        viewModelScope.launch {
+            val content = repository.readArtifactContent(artifact)
+            _exportEvents.tryEmit(artifact.fileName to content)
+        }
+    }
+
+    fun saveCodeBlockAsArtifact(language: String, code: String) {
+        viewModelScope.launch {
+            val ext = ArtifactStorage.extensionFromLanguage(language)
+            val fileName = "snippet_${System.currentTimeMillis() % 100000}.$ext"
+            saveArtifact(fileName, code, "terminal_code")
+                .onSuccess { emitToast("Gespeichert: ${it.fileName}") }
+                .onFailure { emitToast("Speichern fehlgeschlagen: ${it.message}") }
+        }
+    }
+
+    fun openCodeInSandbox(language: String, code: String) {
+        val ext = ArtifactStorage.extensionFromLanguage(language)
+        val wrapped = com.example.tools.ToolRegistry.wrapCodeAsHtmlDocument(code, "preview.$ext")
+        _pendingSandboxCode.value = wrapped
+        _requestedTab.value = OllaTab.TOOLS
+    }
+
+    fun openArtifactsTab() {
+        _requestedToolsSection.value = ToolsHubSection.ARTIFACTS
+        _requestedTab.value = OllaTab.TOOLS
+    }
+
+    fun insertTextIntoTerminal(text: String) {
+        _pendingTerminalDraft.value = text
+        _requestedTab.value = OllaTab.TERMINAL
     }
 
     fun refreshSystemStatus() {
@@ -218,121 +356,415 @@ class OllaNodeViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        if (isGenerating.value) return
+        if (isGenerating.value || _isTerminalActive.value || _isGeminiActive.value) return
 
+        val useGemini = settingsStore.current.geminiEnabled && !fromVoiceConversation
+        userStoppedGeneration = false
+        _repetitionFailure.value = null
+        _retryStatus.value = null
         autoListenJob?.cancel()
         activeGenJob?.cancel()
+        activeGeminiJob?.cancel()
         activeGenJob = viewModelScope.launch {
-            val activeModel = loadedModel.value
-            repository.addTerminalEntry(
-                TerminalEntryEntity(role = "user", content = trimmed, modelName = activeModel?.name.orEmpty())
-            )
-            if (activeModel == null) {
-                val msg = "Kein GGUF-Modell im RAM geladen. Wechsle zu „Modelle“, lade ein Modell herunter/importiere es und tippe auf „Laden“ — oder nutze /use <name>."
+            _isTerminalActive.value = true
+            try {
+                val activeModel = loadedModel.value
+                val userEntryModel = when {
+                    useGemini && activeModel != null -> "${activeModel.name} + Gemini"
+                    useGemini -> "Gemini"
+                    else -> activeModel?.name.orEmpty()
+                }
                 repository.addTerminalEntry(
-                    TerminalEntryEntity(role = "system", content = msg, isError = true)
+                    TerminalEntryEntity(role = "user", content = trimmed, modelName = userEntryModel)
                 )
-                if (fromVoiceConversation) {
-                    voiceEngine.setThinking(false)
-                    _lastVoiceReply.value = "Bitte lade zuerst ein GGUF-Modell."
+
+                if (useGemini && !userStoppedGeneration) {
+                    launchGeminiParallel(
+                        prompt = trimmed,
+                        systemPrompt = settingsStore.current.systemPrompt
+                    )
                 }
-                return@launch
-            }
 
-            if (fromVoiceConversation) {
-                autoListenSuppressed = false
-                voiceEngine.setThinking(true, "Generiere lokale Antwort…")
-            }
-            _streamingText.value = ""
-            val params = settingsStore.toGenerationParams()
-            val accumulated = StringBuilder()
-            var finalTokens = 0
-            var finalDuration = 0L
-            var finalTps = 0.0
-            var errMsg: String? = null
-
-            val started = System.currentTimeMillis()
-            engine.generate(trimmed, params).collect { chunk ->
-                if (chunk.errorMessage != null) {
-                    errMsg = chunk.errorMessage
-                }
-                if (chunk.text.isNotEmpty()) {
-                    accumulated.append(chunk.text)
-                    _streamingText.value = accumulated.toString()
-                }
-                if (chunk.isDone) {
-                    finalTokens = chunk.tokensGenerated
-                    finalDuration = chunk.durationMs
-                    finalTps = chunk.tokensPerSec
-                }
-            }
-
-            // Record local terminal call in request logs too
-            repository.recordLog(
-                RequestLogEntity(
-                    timestamp = System.currentTimeMillis(),
-                    method = "POST",
-                    path = if (fromVoiceConversation) "/voice/local" else "/terminal/local",
-                    clientIp = "127.0.0.1",
-                    statusCode = if (errMsg == null) 200 else 500,
-                    latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
-                    modelName = activeModel.name,
-                    tokensOut = finalTokens,
-                    errorMessage = errMsg.orEmpty(),
-                    requestPreview = trimmed.take(120)
-                )
-            )
-
-            val output = accumulated.toString()
-            val finalContent = if (output.isNotBlank()) output else (errMsg ?: "(Keine Ausgabe)")
-            _streamingText.value = ""
-            val savedId = repository.addTerminalEntry(
-                TerminalEntryEntity(
-                    role = "assistant",
-                    content = finalContent,
-                    modelName = activeModel.name,
-                    tokensGenerated = finalTokens,
-                    durationMs = finalDuration,
-                    tokensPerSec = finalTps,
-                    isError = errMsg != null && output.isBlank()
-                )
-            )
-
-            if (fromVoiceConversation) {
-                _lastVoiceReply.value = finalContent
-                voiceEngine.setThinking(false)
-                val currentSettings = settingsStore.current
-                val shouldSpeak = output.isNotBlank() && !autoListenSuppressed
-                if (shouldSpeak && voiceState.value.isOverlayOpen) {
-                    voiceEngine.speak(
-                        rawText = output,
-                        settings = currentSettings,
-                        entryId = savedId
-                    ) { interruptedOrError ->
-                        if (!interruptedOrError &&
-                            !autoListenSuppressed &&
-                            settingsStore.current.voiceAutoListen &&
-                            voiceState.value.isOverlayOpen
-                        ) {
-                            scheduleAutoListen()
+                if (activeModel == null) {
+                    if (useGemini) {
+                        repository.addTerminalEntry(
+                            TerminalEntryEntity(
+                                role = "system",
+                                content = app.getString(R.string.terminal_gemini_no_local_hint),
+                                isError = false
+                            )
+                        )
+                    } else {
+                        val msg = "Kein GGUF-Modell im RAM geladen. Wechsle zu „Modelle“, lade ein Modell herunter/importiere es und tippe auf „Laden“ — oder nutze /use <name>."
+                        repository.addTerminalEntry(
+                            TerminalEntryEntity(role = "system", content = msg, isError = true)
+                        )
+                        if (fromVoiceConversation) {
+                            voiceEngine.setThinking(false)
+                            _lastVoiceReply.value = "Bitte lade zuerst ein GGUF-Modell."
                         }
                     }
+                    return@launch
                 }
-            } else if (settingsStore.current.voiceSpeakTerminalReplies && output.isNotBlank()) {
-                voiceEngine.speak(
-                    rawText = output,
-                    settings = settingsStore.current,
-                    entryId = savedId
+
+                if (fromVoiceConversation) {
+                    autoListenSuppressed = false
+                    voiceEngine.setThinking(true, "Generiere lokale Antwort…")
+                }
+
+                val toolsActive = settingsStore.current.toolsEnabledInTerminal && !fromVoiceConversation
+                val baseParams = if (toolsActive) {
+                    val base = settingsStore.toGenerationParams()
+                    val addon = ToolCallParser.buildSystemPromptAddon(toolRegistry.definitions)
+                    base.copy(systemPrompt = listOf(base.systemPrompt, addon).filter { it.isNotBlank() }.joinToString("\n"))
+                } else {
+                    settingsStore.toGenerationParams()
+                }
+                val allowedTools = toolRegistry.definitions.map { it.name }.toSet()
+
+                var repetitionStops = 0
+                var toolRounds = 0
+                var currentPrompt = trimmed
+                val accumulated = StringBuilder()
+                var finalTokens = 0
+                var finalDuration = 0L
+                var finalTps = 0.0
+                var errMsg: String? = null
+                val overallStarted = System.currentTimeMillis()
+
+                while (!userStoppedGeneration) {
+                    accumulated.setLength(0)
+                    _streamingText.value = ""
+                    finalTokens = 0
+                    finalDuration = 0L
+                    finalTps = 0.0
+                    errMsg = null
+
+                    val attemptParams = if (repetitionStops == 0) {
+                        baseParams
+                    } else {
+                        baseParams.copy(
+                            temperature = (baseParams.temperature + 0.15f * repetitionStops).coerceIn(0f, 2.0f),
+                            topP = (baseParams.topP + 0.03f * repetitionStops).coerceIn(0.05f, 1.0f)
+                        )
+                    }
+
+                    val attemptStarted = System.currentTimeMillis()
+                    var loopMatch: RepetitionMatch? = null
+                    var charsSinceCheck = 0
+
+                    engine.generate(currentPrompt, attemptParams)
+                        .takeWhile { chunk ->
+                            if (userStoppedGeneration) return@takeWhile false
+                            if (chunk.errorMessage != null) {
+                                errMsg = chunk.errorMessage
+                            }
+                            if (chunk.text.isNotEmpty()) {
+                                accumulated.append(chunk.text)
+                                charsSinceCheck += chunk.text.length
+                                if (accumulated.length >= 24 && charsSinceCheck >= 6) {
+                                    charsSinceCheck = 0
+                                    val found = RepetitionLoopDetector.detect(accumulated.toString())
+                                    if (found != null) {
+                                        loopMatch = found
+                                        _streamingText.value = ""
+                                        engine.stopGeneration()
+                                        return@takeWhile false
+                                    }
+                                }
+                                _streamingText.value = accumulated.toString()
+                            }
+                            if (chunk.isDone) {
+                                finalTokens = chunk.tokensGenerated
+                                finalDuration = chunk.durationMs
+                                finalTps = chunk.tokensPerSec
+                            }
+                            true
+                        }
+                        .collect()
+
+                    if (loopMatch == null && !userStoppedGeneration && accumulated.length >= 24) {
+                        loopMatch = RepetitionLoopDetector.detect(accumulated.toString())
+                    }
+
+                    if (userStoppedGeneration) {
+                        break
+                    }
+
+                    val detected = loopMatch
+                    if (detected != null) {
+                        repetitionStops++
+                        accumulated.setLength(0)
+                        _streamingText.value = ""
+
+                        repository.recordLog(
+                            RequestLogEntity(
+                                timestamp = System.currentTimeMillis(),
+                                method = "POST",
+                                path = if (fromVoiceConversation) "/voice/local" else "/terminal/local",
+                                clientIp = "127.0.0.1",
+                                statusCode = 409,
+                                latencyMs = (System.currentTimeMillis() - attemptStarted).coerceAtLeast(1L),
+                                modelName = activeModel.name,
+                                tokensOut = finalTokens,
+                                errorMessage = "Wiederholungsschleife ($repetitionStops/$MAX_REPETITION_STOPS): ${detected.reason}",
+                                requestPreview = trimmed.take(120)
+                            )
+                        )
+
+                        if (repetitionStops >= MAX_REPETITION_STOPS) {
+                            val failMsg = "${app.getString(R.string.terminal_loop_failed_title)}. ${app.getString(R.string.terminal_loop_failed_body)}"
+                            repository.addTerminalEntry(
+                                TerminalEntryEntity(
+                                    role = "system",
+                                    content = failMsg,
+                                    modelName = activeModel.name,
+                                    isError = true
+                                )
+                            )
+                            _repetitionFailure.value = RepetitionFailureState(
+                                prompt = trimmed,
+                                stopsCount = repetitionStops,
+                                reason = detected.reason
+                            )
+                            if (fromVoiceConversation) {
+                                voiceEngine.setThinking(false)
+                                _lastVoiceReply.value = failMsg
+                            }
+                            return@launch
+                        }
+
+                        val nextAttempt = repetitionStops + 1
+                        val statusMsg = app.getString(R.string.terminal_loop_retrying, nextAttempt, MAX_REPETITION_STOPS)
+                        _retryStatus.value = statusMsg
+                        if (fromVoiceConversation) {
+                            voiceEngine.setThinking(true, statusMsg)
+                        }
+                        delay(RETRY_SETTLE_DELAY_MS)
+                        continue
+                    }
+
+                    // Check for optional tool call when enabled
+                    if (toolsActive && toolRounds < MAX_TOOL_ROUNDS) {
+                        val toolCall = ToolCallParser.parseFirstToolCall(
+                            rawOutput = accumulated.toString(),
+                            allowedNames = allowedTools,
+                            source = ToolSource.TERMINAL
+                        )
+                        if (toolCall != null) {
+                            toolRounds++
+                            _streamingText.value = ""
+                            _retryStatus.value = "Führe Tool aus: ${toolCall.name}…"
+                            val toolResult = toolRegistry.execute(toolCall)
+                            _retryStatus.value = null
+                            val toolLogContent = buildString {
+                                append("Tool: ${toolResult.toolName} · ${toolResult.summary}")
+                                if (toolResult.artifact != null) {
+                                    append("\nArtefakt: ${toolResult.artifact.fileName}")
+                                }
+                            }
+                            repository.addTerminalEntry(
+                                TerminalEntryEntity(
+                                    role = "tool",
+                                    content = toolLogContent,
+                                    modelName = toolResult.toolName,
+                                    durationMs = toolResult.durationMs,
+                                    isError = !toolResult.success
+                                )
+                            )
+                            currentPrompt = buildString {
+                                appendLine("Ursprüngliche Anfrage: $trimmed")
+                                appendLine()
+                                appendLine("[TOOL_RESULT ${toolResult.toolName}]:")
+                                appendLine(toolResult.outputText.take(4000))
+                                appendLine()
+                                append("Nutze dieses Ergebnis und antworte jetzt klar auf Deutsch in Markdown. Wenn du noch ein weiteres Werkzeug brauchst (z. B. create_artifact), rufe es jetzt auf.")
+                            }
+                            continue
+                        }
+                    }
+
+                    // Attempt finished cleanly without a repetition loop or tool call
+                    _retryStatus.value = null
+                    break
+                }
+
+                if (userStoppedGeneration && accumulated.isEmpty()) {
+                    return@launch
+                }
+
+                // Record local terminal call in request logs too
+                repository.recordLog(
+                    RequestLogEntity(
+                        timestamp = System.currentTimeMillis(),
+                        method = "POST",
+                        path = if (fromVoiceConversation) "/voice/local" else "/terminal/local",
+                        clientIp = "127.0.0.1",
+                        statusCode = if (errMsg == null) 200 else 500,
+                        latencyMs = (System.currentTimeMillis() - overallStarted).coerceAtLeast(1L),
+                        modelName = activeModel.name,
+                        tokensOut = finalTokens,
+                        errorMessage = errMsg.orEmpty(),
+                        requestPreview = trimmed.take(120)
+                    )
                 )
+
+                val output = ToolCallParser.stripToolCallMarkup(accumulated.toString()).ifBlank { accumulated.toString() }
+                val finalContent = if (output.isNotBlank()) output else (errMsg ?: "(Keine Ausgabe)")
+                _streamingText.value = ""
+                val savedId = repository.addTerminalEntry(
+                    TerminalEntryEntity(
+                        role = "assistant",
+                        content = finalContent,
+                        modelName = activeModel.name,
+                        tokensGenerated = finalTokens,
+                        durationMs = finalDuration,
+                        tokensPerSec = finalTps,
+                        isError = errMsg != null && output.isBlank()
+                    )
+                )
+
+                if (repetitionStops > 0 && output.isNotBlank()) {
+                    emitToast("Antwort nach automatischem Neustart erstellt")
+                }
+
+                if (fromVoiceConversation) {
+                    _lastVoiceReply.value = finalContent
+                    voiceEngine.setThinking(false)
+                    val currentSettings = settingsStore.current
+                    val shouldSpeak = output.isNotBlank() && !autoListenSuppressed
+                    if (shouldSpeak && voiceState.value.isOverlayOpen) {
+                        voiceEngine.speak(
+                            rawText = output,
+                            settings = currentSettings,
+                            entryId = savedId
+                        ) { interruptedOrError ->
+                            if (!interruptedOrError &&
+                                !autoListenSuppressed &&
+                                settingsStore.current.voiceAutoListen &&
+                                voiceState.value.isOverlayOpen
+                            ) {
+                                scheduleAutoListen()
+                            }
+                        }
+                    }
+                } else if (settingsStore.current.voiceSpeakTerminalReplies && output.isNotBlank()) {
+                    voiceEngine.speak(
+                        rawText = output,
+                        settings = settingsStore.current,
+                        entryId = savedId
+                    )
+                }
+            } finally {
+                _streamingText.value = ""
+                _retryStatus.value = null
+                _isTerminalActive.value = false
             }
         }
     }
 
+    private fun launchGeminiParallel(prompt: String, systemPrompt: String) {
+        activeGeminiJob = viewModelScope.launch {
+            _isGeminiActive.value = true
+            _streamingGeminiText.value = ""
+            _activeGeminiModelName.value = GeminiInferenceClient.PRIMARY_MODEL_NAME
+            val buffer = StringBuilder()
+            try {
+                geminiClient.streamGenerate(prompt = prompt, systemPrompt = systemPrompt).collect { event ->
+                    when (event) {
+                        is GeminiStreamEvent.Started -> {
+                            _activeGeminiModelName.value = event.modelName
+                            buffer.setLength(0)
+                            _streamingGeminiText.value = ""
+                        }
+                        is GeminiStreamEvent.Delta -> {
+                            _activeGeminiModelName.value = event.modelName
+                            buffer.append(event.text)
+                            _streamingGeminiText.value = buffer.toString()
+                        }
+                        is GeminiStreamEvent.Done -> {
+                            _activeGeminiModelName.value = event.modelName
+                            _streamingGeminiText.value = ""
+                            repository.addTerminalEntry(
+                                TerminalEntryEntity(
+                                    role = "assistant",
+                                    content = event.fullText,
+                                    modelName = "Gemini · ${event.modelName}",
+                                    durationMs = event.durationMs,
+                                    isError = false
+                                )
+                            )
+                            repository.recordLog(
+                                RequestLogEntity(
+                                    timestamp = System.currentTimeMillis(),
+                                    method = "POST",
+                                    path = "/terminal/gemini",
+                                    clientIp = "cloud",
+                                    statusCode = 200,
+                                    latencyMs = event.durationMs,
+                                    modelName = event.modelName,
+                                    requestPreview = prompt.take(120)
+                                )
+                            )
+                        }
+                        is GeminiStreamEvent.Error -> {
+                            _streamingGeminiText.value = ""
+                            repository.addTerminalEntry(
+                                TerminalEntryEntity(
+                                    role = "assistant",
+                                    content = event.message,
+                                    modelName = "Gemini · ${event.modelName}",
+                                    isError = true
+                                )
+                            )
+                            repository.recordLog(
+                                RequestLogEntity(
+                                    timestamp = System.currentTimeMillis(),
+                                    method = "POST",
+                                    path = "/terminal/gemini",
+                                    clientIp = "cloud",
+                                    statusCode = 500,
+                                    latencyMs = 1L,
+                                    modelName = event.modelName,
+                                    errorMessage = event.message,
+                                    requestPreview = prompt.take(120)
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                _streamingGeminiText.value = ""
+                _isGeminiActive.value = false
+            }
+        }
+    }
+
+    fun clearRepetitionFailure() {
+        _repetitionFailure.value = null
+    }
+
     fun stopGeneration() {
+        userStoppedGeneration = true
         autoListenSuppressed = true
         autoListenJob?.cancel()
+        _retryStatus.value = null
         engine.stopGeneration()
+        activeGenJob?.cancel()
+        activeGeminiJob?.cancel()
+        _streamingText.value = ""
+        _streamingGeminiText.value = ""
+        _isTerminalActive.value = false
+        _isGeminiActive.value = false
         voiceEngine.setThinking(false)
+    }
+
+    companion object {
+        const val MAX_REPETITION_STOPS = 3
+        const val MAX_TOOL_ROUNDS = 3
+        private const val RETRY_SETTLE_DELAY_MS = 400L
     }
 
     // --- Voice & Speech ---

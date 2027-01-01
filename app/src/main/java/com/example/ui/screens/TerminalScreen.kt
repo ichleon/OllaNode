@@ -42,9 +42,15 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Memory
@@ -54,6 +60,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -84,6 +92,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -94,6 +104,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -108,6 +120,7 @@ import com.example.engine.VoiceCaptureMode
 import com.example.engine.VoicePhase
 import com.example.engine.VoiceUiState
 import com.example.ui.components.EmptyTerminalState
+import com.example.ui.components.MarkdownContent
 import com.example.ui.formatClock
 import com.example.ui.theme.MonoStyles
 import kotlin.math.roundToInt
@@ -117,7 +130,15 @@ import kotlin.math.roundToInt
 fun TerminalScreen(
     entries: List<TerminalEntryEntity>,
     streamingText: String,
+    streamingGeminiText: String = "",
     isGenerating: Boolean,
+    isLocalGenerating: Boolean = isGenerating,
+    isGeminiGenerating: Boolean = false,
+    activeGeminiModelName: String = "",
+    retryStatus: String? = null,
+    repetitionFailurePrompt: String? = null,
+    pendingDraft: String? = null,
+    onConsumePendingDraft: () -> Unit = {},
     loadedModel: LocalModelEntity?,
     settings: ServerSettings,
     snippets: List<PromptSnippetEntity>,
@@ -125,8 +146,14 @@ fun TerminalScreen(
     dictationEvents: Flow<String> = emptyFlow(),
     onSendInput: (String) -> Unit,
     onStopGeneration: () -> Unit,
+    onEditRetryPrompt: () -> Unit = {},
     onSaveParams: (Float, Float, Int, Int, Int, Int, String) -> Unit,
     onAutoSpeakChanged: (Boolean) -> Unit = {},
+    onToolsEnabledChanged: (Boolean) -> Unit = {},
+    onGeminiEnabledChanged: (Boolean) -> Unit = {},
+    onSaveCodeAsArtifact: (language: String, code: String) -> Unit = { _, _ -> },
+    onRunCodeInSandbox: (language: String, code: String) -> Unit = { _, _ -> },
+    onOpenArtifacts: () -> Unit = {},
     onOpenVoiceMode: () -> Unit = {},
     onOpenVoiceSettings: () -> Unit = {},
     onToggleDictation: () -> Unit = {},
@@ -143,10 +170,19 @@ fun TerminalScreen(
     var inputText by remember { mutableStateOf("") }
     var showParamsSheet by remember { mutableStateOf(false) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
+    val composerFocusRequester = remember { FocusRequester() }
     val isDictating = voiceState.phase == VoicePhase.LISTENING &&
         voiceState.captureMode == VoiceCaptureMode.DICTATION
     val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    LaunchedEffect(pendingDraft) {
+        if (!pendingDraft.isNullOrBlank()) {
+            inputText = pendingDraft
+            onConsumePendingDraft()
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
 
     LaunchedEffect(dictationEvents) {
         dictationEvents.collect { text ->
@@ -163,7 +199,8 @@ fun TerminalScreen(
     val showJumpToBottom by remember {
         derivedStateOf { !autoScrollEnabled && !isAtBottom }
     }
-    val bottomAnchorIndex = entries.size + (if (isGenerating) 1 else 0)
+    val streamingItemsCount = (if (isLocalGenerating) 1 else 0) + (if (isGeminiGenerating) 1 else 0)
+    val bottomAnchorIndex = entries.size + streamingItemsCount
 
     val scrollConnection = remember {
         object : NestedScrollConnection {
@@ -330,6 +367,81 @@ fun TerminalScreen(
             }
         }
 
+        // Compact Routing Strip: Gemini API + Auto-Tools toggles
+        Surface(
+            color = MaterialTheme.colorScheme.background,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = settings.geminiEnabled,
+                    onClick = { onGeminiEnabledChanged(!settings.geminiEnabled) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (settings.geminiEnabled) Icons.Default.Cloud else Icons.Default.CloudOff,
+                            contentDescription = stringResource(R.string.terminal_gemini_toggle_desc),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(
+                                if (settings.geminiEnabled) R.string.terminal_gemini_on
+                                else R.string.terminal_gemini_off
+                            ),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("terminal_gemini_toggle_button")
+                )
+                FilterChip(
+                    selected = settings.toolsEnabledInTerminal,
+                    onClick = { onToolsEnabledChanged(!settings.toolsEnabledInTerminal) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Build,
+                            contentDescription = stringResource(R.string.tools_terminal_toggle_long),
+                            modifier = Modifier.size(15.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.tools_terminal_toggle),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("terminal_tools_toggle_button")
+                )
+                Spacer(Modifier.weight(1f))
+                val modeLabel = when {
+                    settings.geminiEnabled && loadedModel != null -> stringResource(R.string.terminal_gemini_mode_dual)
+                    settings.geminiEnabled -> stringResource(R.string.terminal_gemini_mode_cloud_only)
+                    else -> stringResource(R.string.terminal_gemini_mode_local_only)
+                }
+                Text(
+                    text = modeLabel,
+                    style = MonoStyles.LogLine,
+                    color = if (settings.geminiEnabled) MaterialTheme.colorScheme.secondary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
         // Scrollable Console Output
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (entries.isEmpty() && !isGenerating) {
@@ -368,14 +480,38 @@ fun TerminalScreen(
                             entry = entry,
                             isSpeaking = isSpeakingThis,
                             onCopy = { copyText(entry.content) },
+                            onCopyCode = { copyText(it) },
+                            onSaveCodeAsArtifact = onSaveCodeAsArtifact,
+                            onRunCodeInSandbox = onRunCodeInSandbox,
+                            onOpenArtifacts = onOpenArtifacts,
                             onToggleSpeak = { onToggleSpeakEntry(entry) }
                         )
                     }
-                    if (isGenerating) {
+                    if (isGeminiGenerating) {
+                        item(key = "streaming_gemini_bubble") {
+                            StreamingGeminiRow(
+                                text = streamingGeminiText,
+                                modelName = activeGeminiModelName.ifBlank { "gemini-4-hydrogen" }
+                            )
+                        }
+                    }
+                    if (isLocalGenerating) {
                         item(key = "streaming_bubble") {
                             StreamingAssistantRow(
                                 text = streamingText,
-                                modelName = loadedModel?.name.orEmpty()
+                                modelName = loadedModel?.name.orEmpty(),
+                                retryStatus = retryStatus
+                            )
+                        }
+                    }
+                    if (!isGenerating && repetitionFailurePrompt != null) {
+                        item(key = "repetition_failure_card") {
+                            RepetitionFailureCard(
+                                onEditAndResend = {
+                                    inputText = repetitionFailurePrompt
+                                    onEditRetryPrompt()
+                                    runCatching { composerFocusRequester.requestFocus() }
+                                }
                             )
                         }
                     }
@@ -491,6 +627,7 @@ fun TerminalScreen(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .weight(1f)
+                        .focusRequester(composerFocusRequester)
                         .testTag("terminal_prompt_input")
                 )
 
@@ -566,6 +703,8 @@ fun TerminalScreen(
             settings = settings,
             onDismiss = { showParamsSheet = false },
             onAutoSpeakChanged = onAutoSpeakChanged,
+            onToolsEnabledChanged = onToolsEnabledChanged,
+            onGeminiEnabledChanged = onGeminiEnabledChanged,
             onOpenVoiceSettings = {
                 showParamsSheet = false
                 onOpenVoiceSettings()
@@ -596,6 +735,10 @@ private fun TerminalEntryRow(
     entry: TerminalEntryEntity,
     isSpeaking: Boolean,
     onCopy: () -> Unit,
+    onCopyCode: (String) -> Unit,
+    onSaveCodeAsArtifact: (String, String) -> Unit,
+    onRunCodeInSandbox: (String, String) -> Unit,
+    onOpenArtifacts: () -> Unit,
     onToggleSpeak: () -> Unit
 ) {
     when (entry.role) {
@@ -631,6 +774,50 @@ private fun TerminalEntryRow(
             )
         }
 
+        "tool" -> {
+            val hasArtifact = entry.content.contains("Artefakt:")
+            Surface(
+                onClick = { if (hasArtifact) onOpenArtifacts() },
+                shape = RoundedCornerShape(8.dp),
+                color = if (entry.isError) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                border = BorderStroke(
+                    1.dp,
+                    if (entry.isError) MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                    else MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (hasArtifact) Icons.Default.FolderOpen else Icons.Default.Build,
+                        contentDescription = null,
+                        tint = if (entry.isError) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = entry.content,
+                        style = MonoStyles.LogLine,
+                        color = if (entry.isError) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (entry.durationMs > 0L) {
+                        Text(
+                            text = "${entry.durationMs} ms",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            }
+        }
+
         "system" -> {
             Surface(
                 shape = RoundedCornerShape(8.dp),
@@ -654,24 +841,60 @@ private fun TerminalEntryRow(
         }
 
         else -> {
+            var showRaw by remember(entry.id) { mutableStateOf(false) }
+            val isGeminiEntry = entry.modelName.startsWith("Gemini")
+            val accentColor = if (isGeminiEntry) MaterialTheme.colorScheme.secondary
+            else MaterialTheme.colorScheme.primary
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(
                     1.dp,
                     if (entry.isError) MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                    else accentColor.copy(alpha = if (isGeminiEntry) 0.55f else 0.35f)
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 6.dp)) {
-                    Text(
-                        text = entry.content,
-                        style = MonoStyles.TerminalBody,
-                        color = if (entry.isError) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(end = 8.dp)
-                    )
+                    if (isGeminiEntry) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Cloud,
+                                contentDescription = stringResource(R.string.terminal_gemini_cloud_badge),
+                                tint = if (entry.isError) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.terminal_gemini_cloud_badge),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (entry.isError) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                    if (showRaw || entry.isError) {
+                        Text(
+                            text = entry.content,
+                            style = MonoStyles.TerminalBody,
+                            color = if (entry.isError) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                    } else {
+                        MarkdownContent(
+                            markdown = entry.content,
+                            textColor = MaterialTheme.colorScheme.onSurface,
+                            onCopyCode = onCopyCode,
+                            onSaveCodeAsArtifact = onSaveCodeAsArtifact,
+                            onRunCodeInSandbox = onRunCodeInSandbox,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                    }
                     Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -683,15 +906,33 @@ private fun TerminalEntryRow(
                             if (entry.modelName.isNotBlank()) append(" · ${entry.modelName}")
                             if (entry.tokensGenerated > 0) append(" · ${entry.tokensGenerated} tok")
                             if (entry.tokensPerSec > 0.0) append(" · ${"%.1f".format(entry.tokensPerSec)} tok/s")
+                            if (entry.tokensGenerated == 0 && entry.durationMs > 0L) append(" · ${entry.durationMs} ms")
                         }
                         Text(
                             text = meta,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                            color = if (entry.isError) MaterialTheme.colorScheme.error
+                            else accentColor.copy(alpha = 0.85f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        if (!entry.isError) {
+                            IconButton(
+                                onClick = { showRaw = !showRaw },
+                                modifier = Modifier.testTag("terminal_toggle_raw_${entry.id}")
+                            ) {
+                                Icon(
+                                    imageVector = if (showRaw) Icons.Default.Visibility else Icons.Default.Code,
+                                    contentDescription = stringResource(
+                                        if (showRaw) R.string.md_toggle_rendered else R.string.md_toggle_raw
+                                    ),
+                                    tint = if (showRaw) MaterialTheme.colorScheme.secondary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = onToggleSpeak,
                             modifier = Modifier.testTag("terminal_speak_entry_${entry.id}")
@@ -723,7 +964,11 @@ private fun TerminalEntryRow(
 }
 
 @Composable
-private fun StreamingAssistantRow(text: String, modelName: String) {
+private fun StreamingAssistantRow(
+    text: String,
+    modelName: String,
+    retryStatus: String? = null
+) {
     val infinite = rememberInfiniteTransition(label = "cursor_blink")
     val showCursor by infinite.animateFloat(
         initialValue = 0f,
@@ -734,21 +979,142 @@ private fun StreamingAssistantRow(text: String, modelName: String) {
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)),
+        border = BorderStroke(
+            1.dp,
+            if (retryStatus != null) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
+            else MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f)
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
+            if (text.isNotEmpty() || retryStatus == null) {
+                MarkdownContent(
+                    markdown = text,
+                    isStreaming = true,
+                    showCursor = showCursor > 0.5f,
+                    textColor = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             Text(
-                text = text + if (showCursor > 0.5f) "▌" else " ",
-                style = MonoStyles.TerminalBody,
-                color = MaterialTheme.colorScheme.onSurface
+                text = if (retryStatus != null) {
+                    "$retryStatus · $modelName"
+                } else {
+                    "Generiere lokal… · $modelName"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (retryStatus != null) MaterialTheme.colorScheme.tertiary
+                else MaterialTheme.colorScheme.secondary
             )
-            Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+
+@Composable
+private fun StreamingGeminiRow(
+    text: String,
+    modelName: String
+) {
+    val infinite = rememberInfiniteTransition(label = "gemini_cursor_blink")
+    val showCursor by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(450), RepeatMode.Reverse),
+        label = "gemini_cursor"
+    )
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.75f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(bottom = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Cloud,
+                    contentDescription = stringResource(R.string.terminal_gemini_cloud_badge),
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = stringResource(R.string.terminal_gemini_cloud_badge),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            if (text.isNotEmpty()) {
+                MarkdownContent(
+                    markdown = text,
+                    isStreaming = true,
+                    showCursor = showCursor > 0.5f,
+                    textColor = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             Text(
-                text = "Generiere lokal… · $modelName",
+                text = "${stringResource(R.string.terminal_gemini_streaming)} · $modelName",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.secondary
             )
+        }
+    }
+}
+
+@Composable
+private fun RepetitionFailureCard(
+    onEditAndResend: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.terminal_loop_failed_title),
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            Text(
+                text = stringResource(R.string.terminal_loop_failed_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Button(
+                onClick = onEditAndResend,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("terminal_edit_retry_prompt_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.terminal_loop_edit_resend))
+            }
         }
     }
 }
@@ -759,6 +1125,8 @@ private fun ParamsBottomSheet(
     settings: ServerSettings,
     onDismiss: () -> Unit,
     onAutoSpeakChanged: (Boolean) -> Unit,
+    onToolsEnabledChanged: (Boolean) -> Unit,
+    onGeminiEnabledChanged: (Boolean) -> Unit,
     onOpenVoiceSettings: () -> Unit,
     onSave: (Float, Float, Int, Int, Int, Int, String) -> Unit
 ) {
@@ -797,6 +1165,80 @@ private fun ParamsBottomSheet(
             LabeledSlider("Max Tokens", "$maxTokens", maxTokens.toFloat(), 64f..2048f) { maxTokens = (it / 32f).roundToInt() * 32 }
             LabeledSlider("Context Size", "$contextSize", contextSize.toFloat(), 512f..4096f) { contextSize = (it / 512f).roundToInt() * 512 }
             LabeledSlider("CPU Threads", "$threads", threads.toFloat(), 1f..8f) { threads = it.roundToInt() }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.geminiEnabled) MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (settings.geminiEnabled) Icons.Default.Cloud else Icons.Default.CloudOff,
+                        contentDescription = stringResource(R.string.terminal_gemini_toggle_desc),
+                        tint = if (settings.geminiEnabled) MaterialTheme.colorScheme.secondary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.terminal_gemini_params_title),
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Text(
+                            text = stringResource(R.string.terminal_gemini_params_desc),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.geminiEnabled,
+                        onCheckedChange = onGeminiEnabledChanged,
+                        modifier = Modifier.testTag("params_gemini_enabled_switch")
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Build,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.tools_terminal_toggle_long),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = settings.toolsEnabledInTerminal,
+                        onCheckedChange = onToolsEnabledChanged,
+                        modifier = Modifier.testTag("params_tools_enabled_switch")
+                    )
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,

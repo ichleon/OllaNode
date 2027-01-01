@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.example.data.OllaNodeRepository
+import com.example.data.local.ArtifactStorage
 import com.example.data.local.OllaNodeDatabase
 import com.example.data.local.ServerSettingsStore
 import com.example.data.model.ServerRuntimeState
@@ -13,6 +14,7 @@ import com.example.engine.LocalInferenceEngine
 import com.example.engine.ModelDownloadManager
 import com.example.engine.NetworkInfoProvider
 import com.example.server.OllamaHttpServer
+import com.example.tools.ToolRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,12 +29,16 @@ class AppContainer(context: Context) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database = OllaNodeDatabase.getInstance(appContext)
+    val artifactStorage = ArtifactStorage(appContext)
     val repository = OllaNodeRepository(
         modelDao = database.localModelDao(),
         terminalDao = database.terminalDao(),
         snippetDao = database.promptSnippetDao(),
-        logDao = database.requestLogDao()
+        logDao = database.requestLogDao(),
+        artifactDao = database.artifactDao(),
+        artifactStorage = artifactStorage
     )
+    val toolRegistry = ToolRegistry(repository)
     val settingsStore = ServerSettingsStore(appContext)
     val inferenceEngine: LocalInferenceEngine = LlamaCppInferenceEngine(appContext)
     val downloadManager = ModelDownloadManager(appContext)
@@ -46,6 +52,7 @@ class AppContainer(context: Context) {
         settingsStore = settingsStore,
         engine = inferenceEngine,
         downloadManager = downloadManager,
+        toolRegistry = toolRegistry,
         runtimeStateProvider = { _runtimeState.value },
         onStatsChanged = { active, total ->
             _runtimeState.update { it.copy(activeRequests = active, totalRequests = total) }

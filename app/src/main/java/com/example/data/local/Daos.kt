@@ -100,3 +100,28 @@ interface RequestLogDao {
     @Query("DELETE FROM request_logs")
     suspend fun clearAll()
 }
+
+@Dao
+interface ArtifactDao {
+    @Query("SELECT * FROM artifacts ORDER BY updatedAt DESC, id DESC")
+    fun observeAll(): Flow<List<ArtifactEntity>>
+
+    @Query("SELECT * FROM artifacts ORDER BY updatedAt DESC, id DESC")
+    suspend fun getAll(): List<ArtifactEntity>
+
+    @Query("SELECT * FROM artifacts WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): ArtifactEntity?
+
+    @Query("SELECT * FROM artifacts WHERE LOWER(fileName) = LOWER(:fileName) LIMIT 1")
+    suspend fun getByFileName(fileName: String): ArtifactEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(artifact: ArtifactEntity): Long
+
+    @Update
+    suspend fun update(artifact: ArtifactEntity)
+
+    @Query("DELETE FROM artifacts WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+

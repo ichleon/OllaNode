@@ -43,7 +43,9 @@ class ServerSettingsStore(context: Context) {
             voiceSpeechPitch = prefs.getFloat(KEY_VOICE_PITCH, 1.0f).coerceIn(0.7f, 1.4f),
             voicePreferOfflineStt = prefs.getBoolean(KEY_VOICE_OFFLINE_STT, true),
             voiceAutoListen = prefs.getBoolean(KEY_VOICE_AUTO_LISTEN, true),
-            voiceSpeakTerminalReplies = prefs.getBoolean(KEY_VOICE_SPEAK_TERMINAL, false)
+            voiceSpeakTerminalReplies = prefs.getBoolean(KEY_VOICE_SPEAK_TERMINAL, false),
+            toolsEnabledInTerminal = prefs.getBoolean(KEY_TOOLS_ENABLED_TERMINAL, true),
+            geminiEnabled = prefs.getBoolean(KEY_GEMINI_ENABLED, false)
         )
     }
 
@@ -72,6 +74,8 @@ class ServerSettingsStore(context: Context) {
             .putBoolean(KEY_VOICE_OFFLINE_STT, next.voicePreferOfflineStt)
             .putBoolean(KEY_VOICE_AUTO_LISTEN, next.voiceAutoListen)
             .putBoolean(KEY_VOICE_SPEAK_TERMINAL, next.voiceSpeakTerminalReplies)
+            .putBoolean(KEY_TOOLS_ENABLED_TERMINAL, next.toolsEnabledInTerminal)
+            .putBoolean(KEY_GEMINI_ENABLED, next.geminiEnabled)
             .apply()
         _settings.value = next
     }
@@ -117,5 +121,7 @@ class ServerSettingsStore(context: Context) {
         private const val KEY_VOICE_OFFLINE_STT = "voice_prefer_offline_stt"
         private const val KEY_VOICE_AUTO_LISTEN = "voice_auto_listen"
         private const val KEY_VOICE_SPEAK_TERMINAL = "voice_speak_terminal_replies"
+        private const val KEY_TOOLS_ENABLED_TERMINAL = "tools_enabled_in_terminal"
+        private const val KEY_GEMINI_ENABLED = "gemini_enabled"
     }
 }
